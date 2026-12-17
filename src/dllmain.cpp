@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: 0BSD
-// Ski-E-O ResortMapBowlTweaks v1.1.0
+// Ski-E-O ResortMapBowlTweaks v1.1.1
 // Customises bowl centreline strokes and name labels in the Resort Map view.
 
 #include <Windows.h>
@@ -49,8 +49,16 @@ struct ResolvedNativeFunctions {
 ResolvedNativeFunctions g_nativeFunctions{};
 
 constexpr int kMaxSourceRecords = 512;
-constexpr std::size_t kSourceRecordBytes = 120;
+// CL9750 geometry record (144 bytes): shape +0x00, points TArray +0x18,
+// closed flag +0x28, label-anchor FVector +0x30 (new in CL9750), name FText +0x48.
+// CL8239 used a 120-byte record with the name FText at +0x30.
+constexpr std::size_t kSourceRecordBytes = 144;
+constexpr std::size_t kSourceRecordNameOffset = 0x48;
 constexpr std::size_t kSourceContextBytes = 192; // read by generator through +176
+// Native map-widget fields (CL9750; each moved +8 from CL8239).
+constexpr std::uintptr_t kMapLabelCanvasOffset = 0x520;   // CL8239: 0x518
+constexpr std::uintptr_t kMapStrokeLayerOffset = 0x528;   // CL8239: 0x520
+constexpr std::uintptr_t kMapPlacedLabelsOffset = 0x538;  // CL8239: 0x530
 constexpr int kMaxCenterlineBowlPoints = 512;
 constexpr int kCenterlineSlices = 32;
 
@@ -348,24 +356,30 @@ bool validate_native_layout_evidence(const ResolvedNativeFunctions& f) {
         return true;
     };
     // Geometry source records: table offset, stride, points, and closed flag.
+    // Stride 144 = lea rcx,[rax+rax*8]; shl rcx,4.
     if (!require("source_context+0x70", f.generator, 0x580, {0x4C,0x8D,0x6B,0x70}) ||
-        !require("geometry_stride_120", f.generator, 0x580, {0x48,0x6B,0xC8,0x78}) ||
+        !require("geometry_stride_144", f.generator, 0x580,
+                 {0x48,0x8D,0x0C,0xC0,0x8B,0x46,0x08,0x48,0xC1,0xE1,0x04}) ||
         !require("geometry_points+0x18", f.generator, 0x580, {0x49,0x8B,0x7D,0x18}) ||
         !require("geometry_closed+0x28", f.generator, 0x580, {0x41,0x80,0x7D,0x28,0x00}))
         return false;
-    // Map rebuild: label canvas, placement records, and geometry stride.
-    if (!require("LabelCanvas+0x518", f.fullMapRebuild, 0x380, {0x49,0x8B,0x8D,0x18,0x05,0x00,0x00}) ||
-        !require("placement_array+0x530", f.fullMapRebuild, 0x380, {0x4D,0x8D,0x8D,0x30,0x05,0x00,0x00}) ||
+    // Map rebuild: label canvas, placement records, geometry stride and name field.
+    if (!require("LabelCanvas+0x520", f.fullMapRebuild, 0x380, {0x49,0x8B,0x8D,0x20,0x05,0x00,0x00}) ||
+        !require("placement_array+0x538", f.fullMapRebuild, 0x380, {0x4D,0x8D,0x8D,0x38,0x05,0x00,0x00}) ||
         !require("placement_stride_104", f.fullMapRebuild, 0x380, {0xB9,0x68,0x00,0x00,0x00}) ||
-        !require("rebuild_geometry_stride_120", f.fullMapRebuild, 0x380, {0x48,0x6B,0xC8,0x78}))
+        !require("rebuild_geometry_stride_144", f.fullMapRebuild, 0x380,
+                 {0x48,0x8D,0x0C,0xC0,0x48,0x03,0xC9}) ||
+        // lea rax,[rbx+8]; lea rcx,[rbx+0x48] -> FText::ToString on each record.
+        !require("geometry_name+0x48", f.fullMapRebuild, 0x1000,
+                 {0x48,0x8D,0x43,0x08,0x48,0x8D,0x4B,0x48}))
         return false;
     // Map stroke installer and painter: stroke layer and record layout.
-    if (!require("StrokeLayer+0x520", f.installMapStrokes, 0x240, {0x49,0x8B,0x8F,0x20,0x05,0x00,0x00}) ||
+    if (!require("StrokeLayer+0x528", f.installMapStrokes, 0x240, {0x49,0x8B,0x8F,0x28,0x05,0x00,0x00}) ||
         !require("installed_stroke_stride_72", f.installMapStrokes, 0x240, {0x48,0x83,0xC7,0x48}) ||
         !require("stroke_array+0x328", f.paintLine, 0x900, {0x48,0x8D,0x99,0x28,0x03,0x00,0x00}))
         return false;
     write_status("LAYOUT native instruction evidence passed " +
-                 std::to_string(passed) + "/11 checks (not a full ABI guarantee).");
+                 std::to_string(passed) + "/12 checks (not a full ABI guarantee).");
     return true;
 }
 
@@ -425,13 +439,13 @@ bool resolve_native_functions(ResolvedNativeFunctions& functions) {
          &functions.paintLine},
         {"map_stroke_installer",
          "48 89 54 24 10 48 89 4C 24 08 53 55 56 57 41 54 41 55 41 56 "
-         "41 57 48 83 EC 58 48 8D 99 40 05 00 00 4C 8B F2 83 7B 0C 00 "
+         "41 57 48 83 EC 58 48 8D 99 48 05 00 00 4C 8B F2 83 7B 0C 00 "
          "4C 8D 63 0C 8B 53 08 4C 8B F9 48 8B 0B",
          &functions.installMapStrokes},
         {"full_map_rebuild",
-         "4C 8B DC 55 49 8D AB 18 FB FF FF 48 81 EC E0 05 00 00 "
-         "48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 00 04 00 00 49 89 7B E8 "
-         "48 8B FA 4D 89 6B D8 4C 8B E9 4D 89 73 D0 45 33 F6",
+         "4C 8B DC 55 49 8D AB 28 FB FF FF 48 81 EC D0 05 00 00 "
+         "48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 F0 03 00 00 49 89 7B E8 "
+         "48 8B FA 4D 89 6B D8 4C 8B E9 4D 89 7B C8 45 33 FF",
          &functions.fullMapRebuild},
         {"label_canvas_attachment",
          "45 33 C0 E9 08 00 00 00 CC CC CC CC CC CC CC CC "
@@ -448,7 +462,8 @@ bool resolve_native_functions(ResolvedNativeFunctions& functions) {
     write_status("All native signatures and layout checks passed. PE timestamp=" +
                  std::to_string(nt->FileHeader.TimeDateStamp) +
                  ", image size=" + std::to_string(imageSize));
-    if (nt->FileHeader.TimeDateStamp != 2061847679U || imageSize != 190664704U) {
+    // Verified build: CL9750 (CL8239 was TimeDateStamp=2061847679, image size=190664704).
+    if (nt->FileHeader.TimeDateStamp != 2392827625U || imageSize != 192655360U) {
         write_status("WARNING: Updated/unverified game build: instruction evidence passed, "
                      "but native layouts, UMG fields and hook ABI are not fully proven.");
     }
@@ -600,7 +615,7 @@ void load_mod_settings() {
         if (!logPath.empty()) {
             std::lock_guard<std::mutex> guard(g_logMutex);
             std::ofstream reset(logPath, std::ios::trunc);
-            if (reset) reset << "ResortMapBowlTweaks 1.1.0\n";
+            if (reset) reset << "ResortMapBowlTweaks 1.1.1\n";
         }
         if (iniStatus == DefaultIniStatus::Created)
             write_status("Created default INI: " + path.string());
@@ -968,7 +983,7 @@ std::wstring ftext_to_label_name(const RC::Unreal::FText* text) {
     return name;
 }
 
-// The supported geometry record stores an FText field at offset +0x30.
+// The supported geometry record stores its name FText at kSourceRecordNameOffset.
 // Collect ALL bowls, independently of the line-visibility configuration.
 // We only attempt FText conversion after verifying shape, closed flag, and
 // a sane polygon point count. If no names can be read, custom styling is skipped.
@@ -991,7 +1006,7 @@ void refresh_bowl_names(std::uintptr_t sourceContext) {
             continue;
         ++bowlCount;
         // The game owns this FText for the duration of the synchronous call.
-        const auto* nameText = reinterpret_cast<const RC::Unreal::FText*>(record + 48);
+        const auto* nameText = reinterpret_cast<const RC::Unreal::FText*>(record + kSourceRecordNameOffset);
         const auto name = ftext_to_label_name(nameText);
         if (name.empty()) ++unreadable;
         else collected.emplace(name);
@@ -1471,7 +1486,7 @@ std::uintptr_t __fastcall hooked_install_map_strokes(std::uintptr_t mapWidget,
     if (g_strokeStyle == StrokeStyle::Hidden) {
         std::uintptr_t layer = 0;
         int suppressed = -1;
-        if (read_at(mapWidget + 0x520, layer) && layer) {
+        if (read_at(mapWidget + kMapStrokeLayerOffset, layer) && layer) {
             std::array<std::uint64_t, 8> indices{};
             for (std::size_t i = 0; i < indices.size(); ++i)
                 indices[i] = g_bowlIndexBits[i].load(std::memory_order_acquire);
@@ -1497,7 +1512,7 @@ void apply_map_label_style_pass(std::uintptr_t mapWidget, const char* stage) {
     if (g_idLabelStyleEnabled) return;
     if (!mapWidget) return;
     std::uintptr_t canvasPtr = 0;
-    if (!read_at(mapWidget + 0x518, canvasPtr) || !canvasPtr ||
+    if (!read_at(mapWidget + kMapLabelCanvasOffset, canvasPtr) || !canvasPtr ||
         !g_panelWidgetClass || !g_getChildrenCountFn || !g_getChildAtFn ||
         !g_textBlockClass) return;
 
@@ -1612,7 +1627,7 @@ void apply_id_label_style_pass(std::uintptr_t mapWidget,
     const bool geometryOk = read_at(sourceContext + 0x70, geometry) &&
         geometry.data && geometry.num > 0 && geometry.num <= kMaxSourceRecords &&
         geometry.max >= geometry.num;
-    const bool placedOk = read_at(mapWidget + 0x530, placed) &&
+    const bool placedOk = read_at(mapWidget + kMapPlacedLabelsOffset, placed) &&
         placed.data && placed.num >= 0 && placed.num <= 1024 &&
         placed.max >= placed.num;
     if (!geometryOk || !labelSourcesOk || !placedOk || !g_textBlockClass ||
@@ -1621,7 +1636,7 @@ void apply_id_label_style_pass(std::uintptr_t mapWidget,
         return;
     }
     std::uintptr_t canvasAddress = 0;
-    if (!read_at(mapWidget + 0x518, canvasAddress) || !canvasAddress) return;
+    if (!read_at(mapWidget + kMapLabelCanvasOffset, canvasAddress) || !canvasAddress) return;
     auto* canvas = reinterpret_cast<RC::Unreal::UObject*>(canvasAddress);
     if (!canvas->IsA(g_panelWidgetClass)) return;
 
@@ -1912,7 +1927,7 @@ bool plausible_source_record_table(const std::vector<std::byte>& records,
 }
 
 // Every invocation is synchronous. Build private shallow copies of the source
-// context + 120-byte record table, with owned centreline arrays. Never modify
+// context + 144-byte record table, with owned centreline arrays. Never modify
 // the game's actual input array, world geometry, or persistent resort data.
 unsigned char __fastcall hooked_generator(std::uintptr_t mapWidget,
                                           std::uintptr_t sourceContext,
@@ -1921,7 +1936,7 @@ unsigned char __fastcall hooked_generator(std::uintptr_t mapWidget,
     reload_visual_settings_if_changed();
     // This is the native map's dedicated LabelCanvas, not a global UMG panel.
     std::uintptr_t labelCanvas = 0;
-    if (mapWidget && read_at(mapWidget + 0x518, labelCanvas) && labelCanvas)
+    if (mapWidget && read_at(mapWidget + kMapLabelCanvasOffset, labelCanvas) && labelCanvas)
         g_activeLabelCanvas.store(labelCanvas, std::memory_order_release);
     // Native ID mode does not need per-record FText name extraction.
     if (!g_idLabelStyleEnabled) refresh_bowl_names(sourceContext);
@@ -2011,7 +2026,7 @@ unsigned char __fastcall hooked_generator(std::uintptr_t mapWidget,
         // suppression is deferred to hooked_install_map_strokes instead.
         publish_bowl_indices(replacedIndices);
         std::uintptr_t layer = 0;
-        if (read_at(mapWidget + 0x520, layer) && layer)
+        if (read_at(mapWidget + kMapStrokeLayerOffset, layer) && layer)
             g_mapStrokeLayer.store(layer, std::memory_order_release);
     } else {
         publish_bowl_indices({});
@@ -2025,7 +2040,7 @@ class ResortMapBowlTweaks final : public RC::CppUserModBase {
 public:
     ResortMapBowlTweaks() : RC::CppUserModBase() {
         ModName = STR("ResortMapBowlTweaks");
-        ModVersion = STR("1.1.0");
+        ModVersion = STR("1.1.1");
         ModDescription = STR("Configurable bowl centrelines and bowl-only map labels");
         ModAuthors = STR("Resort Map Bowl Tweaks project");
         // Do not touch logs here: INI settings are loaded in on_unreal_init().
