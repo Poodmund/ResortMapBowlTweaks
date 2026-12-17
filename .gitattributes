@@ -1,0 +1,6 @@
+# Store text with LF in the repository and check it out with CRLF on every
+# machine, so commits never warn about or churn line endings.
+* text=auto eol=crlf
+
+*.png binary
+*.dll binary

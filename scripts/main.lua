@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: 0BSD
--- ResortMapBowlTweaks v1.2.0: in-game Interface settings.
+-- ResortMapBowlTweaks v1.3.0: in-game Interface settings.
 -- The four visual options are committed only through the game's Apply action.
 -- The native component reloads the committed INI before rebuilding Resort Map.
 
@@ -78,6 +78,14 @@ local function parent(obj)
     local p = valid(obj) and safe(function() return obj:GetParent() end) or nil
     return valid(p) and p or nil
 end
+-- Identity by object address; cheaper than comparing full object paths.
+local function address(obj)
+    return valid(obj) and safe(function() return obj:GetAddress() end) or nil
+end
+local function same(a,b)
+    local x=address(a)
+    return x~=nil and x==address(b)
+end
 local ui_debug_enabled = false
 local CONFIG_PATH, CONFIG_SOURCE
 local function report(message)
@@ -122,16 +130,44 @@ local INI_KEYS={"lines","dash_length","gap_length","trail_name_text"}
 local function trimmed(value)
     return tostring(value):match("^%s*(.-)%s*$")
 end
+-- INI rules shared with the native loader: ';' starts a comment anywhere on a
+-- line, '#' only at the start of a line (so #RRGGBB colours survive), keys are
+-- read before any section header or inside [ResortMap], and the last
+-- assignment wins.
+local function ini_entries(body)
+    local entries={}
+    local in_section=true
+    for line in (body.."\n"):gmatch("([^\n]*)\n") do
+        line=trimmed((line:gsub("\r$","")):match("^([^;]*)"))
+        if line~="" and line:sub(1,1)~="#" then
+            local section=line:match("^%[([^%]]+)%]$")
+            if section then
+                in_section=trimmed(section):lower()=="resortmap"
+            elseif in_section then
+                local key,value=line:match("^([%w_]+)%s*=%s*(.-)$")
+                if key then entries[key:lower()]=trimmed(value):lower() end
+            end
+        end
+    end
+    return entries
+end
+local function ini_flag(value)
+    return value=="true" or value=="1" or value=="yes"
+end
+local VALUE_ALIASES={trail_name_text={yellow="default"}}
+local LENGTH_RANGES={dash_length={3,30},gap_length={4,60}} -- as in the native loader
 local function normalise_ini_value(key,value)
-    if not allowed[key] then return nil end
-    local candidate=trimmed(value):lower()
-    -- Ignore INI-style semicolon comments, as the C++ loader does.
-    candidate=trimmed(candidate:match("^(.-);") or candidate)
+    if not allowed[key] or value==nil then return nil end
+    local candidate=value
     if key=="dash_length" or key=="gap_length" then
+        -- The native loader accepts any number in range (e.g. 7.5); the UI
+        -- offers whole numbers, so show the nearest one.
         local n=tonumber(candidate)
-        if not n or n%1~=0 then return nil end
-        candidate=tostring(n)
+        local range=LENGTH_RANGES[key]
+        if not n or n~=n or n<range[1] or n>range[2] then return nil end
+        candidate=string.format("%d",math.floor(n+0.5))
     else
+        candidate=VALUE_ALIASES[key] and VALUE_ALIASES[key][candidate] or candidate
         candidate=candidate:sub(1,1):upper()..candidate:sub(2)
     end
     return allowed[key][candidate] and candidate or nil
@@ -149,20 +185,10 @@ local function read_ini_text()
 end
 local function parse_ini_values(body)
     local result=copy_values(committed)
-    local in_section=false
-    for line in (body.."\n"):gmatch("([^\n]*)\n") do
-        line=line:gsub("\r$","")
-        local section=line:match("^%s*%[([^%]]+)%]%s*$")
-        if section then
-            in_section=trimmed(section):lower()=="resortmap"
-        elseif in_section then
-            local key,value=line:match("^%s*([%w_]+)%s*=%s*(.-)%s*$")
-            if key then
-                key=key:lower()
-                local parsed=normalise_ini_value(key,value)
-                if parsed then result[key]=parsed end
-            end
-        end
+    local entries=ini_entries(body)
+    for _,def in ipairs(definitions) do
+        local parsed=normalise_ini_value(def.key,entries[def.key])
+        if parsed then result[def.key]=parsed end
     end
     return result
 end
@@ -256,10 +282,7 @@ local function initialise_from_ini()
     -- Only diagnostic mode produces UI log entries. A missing INI is handled
     -- by the production C++ component's first-run generator.
     local raw,err=read_ini_text()
-    if raw then
-        local v=raw:match("[\r\n]debug%s*=%s*([^\r\n;]+)")
-        ui_debug_enabled = v ~= nil and (trimmed(v):lower()=="true" or trimmed(v)=="1" or trimmed(v):lower()=="yes")
-    end
+    if raw then ui_debug_enabled=ini_flag(ini_entries(raw).debug) end
     report("INI_PATH: script="..tostring(CONFIG_SOURCE).." target="..tostring(CONFIG_PATH)
         .." io_open="..tostring(io~=nil and type(io.open)=="function"))
     if not raw then
@@ -275,6 +298,44 @@ local function enumerate(name)
     local result = safe(function() return FindAllOf(name) end)
     return type(result)=="table" and result or {}
 end
+-- Interface panels are recorded as the game creates them, so the monitor never
+-- has to search every object in the game. FindAllOf is used once at startup
+-- (for panels that already exist) and as the fallback if notifications fail.
+local PANEL_CLASS="/Script/SkiResortSimulator.InterfaceSettingsPanel"
+local known_panels={}
+local panel_notifications=false
+local function remember_panel(panel)
+    local addr=address(panel)
+    if not addr then return end
+    for i=#known_panels,1,-1 do
+        local existing=known_panels[i]
+        if not valid(existing) then
+            table.remove(known_panels,i)
+        elseif address(existing)==addr then
+            return
+        end
+    end
+    known_panels[#known_panels+1]=panel
+end
+local function watch_panels()
+    if type(NotifyOnNewObject)=="function" then
+        panel_notifications=pcall(function()
+            NotifyOnNewObject(PANEL_CLASS,function(panel) remember_panel(panel) end)
+        end)
+    end
+    for _,panel in ipairs(enumerate("InterfaceSettingsPanel")) do remember_panel(panel) end
+    report("PANEL_WATCH: notifications="..tostring(panel_notifications)
+        .." existing="..#known_panels)
+end
+local function current_panels()
+    if not panel_notifications then return enumerate("InterfaceSettingsPanel") end
+    local live={}
+    for i=#known_panels,1,-1 do
+        if not valid(known_panels[i]) then table.remove(known_panels,i) end
+    end
+    for i,panel in ipairs(known_panels) do live[i]=panel end
+    return live
+end
 local function owning_menu(panel)
     local node = panel
     for _=1,12 do
@@ -289,11 +350,11 @@ local function row_of_combo(combo,vbox)
     for _=1,10 do
         local p = parent(node)
         if not valid(p) then return nil,-1 end
-        if full_name(p)==full_name(vbox) then
+        if same(p,vbox) then
             local count = safe(function() return vbox:GetChildrenCount() end) or 0
             for i=0,count-1 do
                 local child = safe(function() return vbox:GetChildAt(i) end)
-                if full_name(child)==full_name(node) then return node,i end
+                if same(child,node) then return node,i end
             end
             return node,-1
         end
@@ -303,7 +364,7 @@ local function row_of_combo(combo,vbox)
 end
 local function find_active_panel()
     local candidates = {}
-    for order,panel in ipairs(enumerate("InterfaceSettingsPanel")) do
+    for order,panel in ipairs(current_panels()) do
         if valid(panel) then
             local native = property(panel,"TrailRatingStyleCombo")
             local node = native
@@ -404,7 +465,7 @@ local function reference_parts(native,vbox)
     local size=parent(native)
     local horizontal=parent(size)
     local border=parent(horizontal)
-    if not valid(border) or full_name(parent(border))~=full_name(vbox) then return nil end
+    if not valid(border) or not same(parent(border),vbox) then return nil end
     local label_size=safe(function() return horizontal:GetChildAt(0) end)
     local text=valid(label_size) and safe(function() return label_size:GetChildAt(0) end) or nil
     return {border=border,horizontal=horizontal,label_size=label_size,
@@ -625,7 +686,7 @@ local function attach_rows(source)
     if install_hooks then install_hooks("menu_ready") end
     local existing=installed[key]
     if existing and valid(existing.container)
-        and full_name(parent(existing.container))==full_name(vbox) then
+        and same(parent(existing.container),vbox) then
         local reopened=sessions[menu_key] and sessions[menu_key].closed
         local session=new_session(menu,menu_key)
         if reopened then sync_widgets(existing,session.draft) end
@@ -657,7 +718,7 @@ local function attach_rows(source)
             return
         end
         local ok=pcall(function() container:AddChildToVerticalBox(part.border) end)
-        if not ok or full_name(parent(part.border))~=full_name(container) then
+        if not ok or not same(parent(part.border),container) then
             report("NO_INSERT: cannot attach row="..def.key)
             return
         end
@@ -673,7 +734,7 @@ local function attach_rows(source)
     end
     local before=safe(function() return vbox:GetChildrenCount() end) or -1
     local ok,err=pcall(function() vbox:AddChildToVerticalBox(container) end)
-    if not ok or full_name(parent(container))~=full_name(vbox) then
+    if not ok or not same(parent(container),vbox) then
         report("NO_INSERT: cannot attach settings group: "..tostring(err))
         return
     end
@@ -722,7 +783,7 @@ reorder_after_trail=function(rec,source)
     local group_index=-1
     for i=0,count-1 do
         local child=safe(function() return vbox:GetChildAt(i) end)
-        if full_name(child)==full_name(rec.container) then group_index=i;break end
+        if same(child,rec.container) then group_index=i;break end
     end
     if not valid(row) or index<0 or group_index<=index+1 or count>100 then
         report("REORDER_SKIP: source="..source.." indexes trail="..tostring(index).." group="..tostring(group_index))
@@ -731,7 +792,7 @@ reorder_after_trail=function(rec,source)
     local tail={}
     for i=index+1,group_index-1 do
         local child=safe(function() return vbox:GetChildAt(i) end)
-        if not valid(child) or child==rec.container then
+        if not valid(child) or same(child,rec.container) then
             report("REORDER_SKIP: unsafe native trailing child")
             return
         end
@@ -767,7 +828,7 @@ reorder_after_trail=function(rec,source)
     end
     local _,new_index=row_of_combo(rec.native,vbox)
     local group=safe(function() return vbox:GetChildAt(new_index+1) end)
-    rec.positioned=valid(group) and full_name(group)==full_name(rec.container)
+    rec.positioned=same(group,rec.container)
     report("REORDER_RESULT: source="..source.." menu="..rec.menu_key.." positioned="..tostring(rec.positioned)
         .." moved_native_rows="..restored
         .." slot_fields_copied="..copied
@@ -871,12 +932,13 @@ end
 local function on_back_pre(Context)
     local menu,key=hook_menu(Context)
     if not key or pending_apply[key] then return end
+    -- Read the spinners first: a change made since the last monitor tick then
+    -- marks the menu dirty before the game's own Back handler runs.
+    local rec=record_for_menu(key)
+    if rec then capture(rec,"back_pre") end
     -- A dirty menu shows "You have unapplied settings. Apply them?" instead of
     -- closing; keep the mod draft until that prompt is answered.
-    local enabled=apply_evidence(menu)
-    if enabled==true then
-        local rec=record_for_menu(key)
-        if rec then capture(rec,"back_prompt") end
+    if apply_evidence(menu)==true then
         report("BACK_PROMPT_EXPECTED: menu="..key.." pending="..describe(sessions[key] and sessions[key].draft))
         return
     end
@@ -943,7 +1005,8 @@ local function monitor_tick()
             active_panel_key=nil
         end
     end
-    if automatic and ticks%3==0 then add_rows("automatic") end
+    -- Look for a newly opened Settings menu only while none is active.
+    if automatic and not rec and ticks%3==0 then add_rows("automatic") end
     if ticks%12==0 then
         for k,entry in pairs(installed) do
             if not valid(entry.panel) or not valid(entry.container) then
@@ -979,7 +1042,8 @@ local function start_monitor()
     report("MONITOR: backend="..backend.." interval_ms="..monitor_interval_ms)
 end
 -- UI is installed automatically. No development hotkeys are registered.
-print(PREFIX .. "v1.2.0 Settings UI loading\n")
-report("v1.2.0 loaded: Interface settings and Apply-only INI persistence")
+print(PREFIX .. "v1.3.0 Settings UI loading\n")
+report("v1.3.0 loaded: Interface settings and Apply-only INI persistence")
 install_hooks("startup")
+watch_panels()
 start_monitor()
