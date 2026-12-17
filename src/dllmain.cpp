@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: 0BSD
-// Ski-E-O ResortMapBowlTweaks v1.1.1
+// Ski-E-O ResortMapBowlTweaks v1.2.0
 // Customises bowl centreline strokes and name labels in the Resort Map view.
 
 #include <Windows.h>
 #include <MinHook.h>
 #include <Mod/CppUserModBase.hpp>
+#include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Unreal/UObject.hpp>
 #include <Unreal/FText.hpp>
 #include <Unreal/FString.hpp>
@@ -47,6 +48,24 @@ struct ResolvedNativeFunctions {
     std::uintptr_t addMapLabel = 0;
 };
 ResolvedNativeFunctions g_nativeFunctions{};
+
+// Executable code spans of skieogame.exe, captured during signature resolution.
+struct CodeSpan { const std::uint8_t* start; std::size_t length; };
+std::vector<CodeSpan> g_codeSpans;
+std::uintptr_t g_moduleBase = 0;
+
+// Settings-menu spinner styling (CL9750). When the game's Settings panels
+// create a USpinnerOptionRow, they copy two non-reflected palette flags from
+// the menu and then run a native style helper that builds the blue (title
+// screen) or gold (in-game) carousel styles. The Lua UI calls into this DLL so
+// its inserted spinners receive exactly the same treatment.
+constexpr std::size_t kSpinnerPaletteFlagOffset = 0x1a10;  // USkiComboBoxString
+constexpr std::size_t kSpinnerRowFlagOffset = 0x1f90;      // USpinnerOptionRow
+constexpr std::size_t kSpinnerRowMinimumSize = 0x1f98;
+using SpinnerStyleFn = void(__fastcall*)(std::uintptr_t spinner);
+SpinnerStyleFn g_spinnerStyle = nullptr;
+RC::Unreal::UClass* g_spinnerRowClass = nullptr;
+std::atomic<unsigned int> g_spinnerStyleCalls{0};
 
 constexpr int kMaxSourceRecords = 512;
 // CL9750 geometry record (144 bytes): shape +0x00, points TArray +0x18,
@@ -257,7 +276,6 @@ bool is_executable_address(const void* ptr) {
 // Find functions in executable PE code sections only. RIP-relative addresses
 // and branch destinations are wildcarded. Data layouts are checked separately.
 struct SignatureByte { std::uint8_t value; bool wildcard; };
-struct CodeSpan { const std::uint8_t* start; std::size_t length; };
 
 bool parse_code_signature(const char* pattern, std::vector<SignatureByte>& result) {
     if (!pattern) return false;
@@ -423,6 +441,10 @@ bool resolve_native_functions(ResolvedNativeFunctions& functions) {
         write_status("ERROR: Executable code sections not found.");
         return false;
     }
+    // Kept for the optional Settings-spinner style helper, which is resolved
+    // independently so that its absence never affects the map hooks.
+    g_codeSpans = spans;
+    g_moduleBase = reinterpret_cast<std::uintptr_t>(base);
     // Patterns for supported native entry points. All must resolve uniquely,
     // including functions unused by the selected display settings.
     struct Target { const char* name; const char* signature; std::uintptr_t* output; };
@@ -468,6 +490,95 @@ bool resolve_native_functions(ResolvedNativeFunctions& functions) {
                      "but native layouts, UMG fields and hook ABI are not fully proven.");
     }
     return true;
+}
+
+// Optional: resolve the native spinner style helper used by the Settings
+// panels. Failure only leaves inserted Settings spinners with Lua styling.
+void resolve_spinner_style_helper() {
+    if (g_codeSpans.empty()) return;
+    std::uintptr_t address = 0;
+    if (!resolve_unique_signature("spinner_style_helper",
+            "48 89 5C 24 18 55 56 57 48 8D AC 24 B0 ED FF FF B8 50 13 00 00 "
+            "E8 ?? ?? ?? ?? 48 2B E0 48 8B F9 0F 29 B4 24 40 13 00 00",
+            g_codeSpans, g_moduleBase, address)) {
+        write_status("WARNING: Settings spinner style helper not found; "
+                     "inserted spinners keep Lua-copied styling.");
+        return;
+    }
+    // cmp byte ptr [rdi+0x1a10],1 -> the palette flag selects blue or gold.
+    std::array<std::uint8_t, 0x80> code{};
+    static constexpr std::uint8_t kPaletteCheck[] = {0x80,0xBF,0x10,0x1A,0x00,0x00,0x01};
+    if (!safe_copy(code.data(), reinterpret_cast<const void*>(address), code.size()) ||
+        std::search(code.begin(), code.end(), std::begin(kPaletteCheck),
+                    std::end(kPaletteCheck)) == code.end()) {
+        write_status("WARNING: Spinner palette-flag evidence missing; native spinner styling disabled.");
+        return;
+    }
+    g_spinnerRowClass = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(
+        nullptr, nullptr, STR("/Script/SkiResortSimulator.SpinnerOptionRow"));
+    if (!g_spinnerRowClass ||
+        static_cast<std::size_t>(g_spinnerRowClass->GetPropertiesSize()) < kSpinnerRowMinimumSize) {
+        write_status("WARNING: SpinnerOptionRow class missing or smaller than expected; "
+                     "native spinner styling disabled.");
+        g_spinnerRowClass = nullptr;
+        return;
+    }
+    g_spinnerStyle = reinterpret_cast<SpinnerStyleFn>(address);
+    write_status("Settings spinner style helper ready.");
+}
+
+bool call_spinner_style(std::uintptr_t spinner) noexcept {
+    __try {
+        g_spinnerStyle(spinner);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Lua: ResortMapBowlTweaks_StyleSpinner(spinnerAddress, referenceAddress) -> bool
+// Both arguments come from UObject:GetAddress() on live widgets. Each must be
+// exactly a USpinnerOptionRow; the reference is the panel's own vanilla row.
+int lua_style_spinner(const RC::LuaMadeSimple::Lua& lua) {
+    bool ok = false;
+    std::string reason = "unavailable";
+    if (lua.get_stack_size() >= 2 && lua.is_integer() && lua.is_integer(2)) {
+        const auto spinner = static_cast<std::uintptr_t>(lua.get_integer());
+        const auto reference = static_cast<std::uintptr_t>(lua.get_integer());
+        const auto expected = reinterpret_cast<std::uintptr_t>(g_spinnerRowClass);
+        std::uintptr_t spinnerClass = 0, referenceClass = 0;
+        std::uint8_t palette = 0xFF, rowFlag = 0xFF;
+        if (!g_spinnerStyle || !expected) {
+            reason = "helper_unavailable";
+        } else if (!spinner || !reference || spinner == reference ||
+                   !read_at(spinner + 0x10, spinnerClass) ||
+                   !read_at(reference + 0x10, referenceClass) ||
+                   spinnerClass != expected || referenceClass != expected) {
+            reason = "not_spinner_rows";
+        } else if (!read_at(reference + kSpinnerPaletteFlagOffset, palette) ||
+                   !read_at(reference + kSpinnerRowFlagOffset, rowFlag) ||
+                   palette > 1 || rowFlag > 1) {
+            reason = "reference_flags_invalid";
+        } else if (!safe_copy(reinterpret_cast<void*>(spinner + kSpinnerPaletteFlagOffset),
+                              &palette, sizeof(palette)) ||
+                   !safe_copy(reinterpret_cast<void*>(spinner + kSpinnerRowFlagOffset),
+                              &rowFlag, sizeof(rowFlag))) {
+            reason = "flag_write_failed";
+        } else if (!call_spinner_style(spinner)) {
+            reason = "style_helper_exception";
+        } else {
+            ok = true;
+            reason = "styled";
+        }
+        const auto call = g_spinnerStyleCalls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (call <= 16) {
+            write_status("Settings spinner style " + std::to_string(call) + ": " + reason +
+                         " palette=" + std::to_string(palette) +
+                         " row_flag=" + std::to_string(rowFlag));
+        }
+    }
+    lua.set_bool(ok);
+    return 1;
 }
 
 const char* line_style_name(StrokeStyle style) {
@@ -615,7 +726,7 @@ void load_mod_settings() {
         if (!logPath.empty()) {
             std::lock_guard<std::mutex> guard(g_logMutex);
             std::ofstream reset(logPath, std::ios::trunc);
-            if (reset) reset << "ResortMapBowlTweaks 1.1.1\n";
+            if (reset) reset << "ResortMapBowlTweaks 1.2.0\n";
         }
         if (iniStatus == DefaultIniStatus::Created)
             write_status("Created default INI: " + path.string());
@@ -2040,7 +2151,7 @@ class ResortMapBowlTweaks final : public RC::CppUserModBase {
 public:
     ResortMapBowlTweaks() : RC::CppUserModBase() {
         ModName = STR("ResortMapBowlTweaks");
-        ModVersion = STR("1.1.1");
+        ModVersion = STR("1.2.0");
         ModDescription = STR("Configurable bowl centrelines and bowl-only map labels");
         ModAuthors = STR("Resort Map Bowl Tweaks project");
         // Do not touch logs here: INI settings are loaded in on_unreal_init().
@@ -2058,7 +2169,10 @@ public:
                                                       g_visualIniBytes);
         }
         // Resolve all five native entrypoints before modifying any game code.
-        if (!resolve_native_functions(g_nativeFunctions)) return;
+        const bool mapFunctionsResolved = resolve_native_functions(g_nativeFunctions);
+        // Independent of the map hooks: only patches widget data on request.
+        resolve_spinner_style_helper();
+        if (!mapFunctionsResolved) return;
         const std::uintptr_t address = g_nativeFunctions.generator;
         MH_STATUS status = MH_Initialize();
         if (status != MH_OK && status != MH_ERROR_ALREADY_INITIALIZED) {
@@ -2235,6 +2349,19 @@ public:
                                     std::to_string(status));
             } else write_status("WARNING: Rebuild function is not executable.");
         }
+    }
+
+    // Called after this mod's own Lua script (Scripts/main.lua) has started.
+    void on_lua_start(RC::LuaMadeSimple::Lua& lua,
+                      RC::LuaMadeSimple::Lua& main_lua,
+                      RC::LuaMadeSimple::Lua& async_lua,
+                      RC::LuaMadeSimple::Lua* hook_lua) override {
+        lua.register_function("ResortMapBowlTweaks_StyleSpinner", &lua_style_spinner);
+        main_lua.register_function("ResortMapBowlTweaks_StyleSpinner", &lua_style_spinner);
+        async_lua.register_function("ResortMapBowlTweaks_StyleSpinner", &lua_style_spinner);
+        if (hook_lua)
+            hook_lua->register_function("ResortMapBowlTweaks_StyleSpinner", &lua_style_spinner);
+        write_status("Lua bridge registered: ResortMapBowlTweaks_StyleSpinner");
     }
 
     ~ResortMapBowlTweaks() override {

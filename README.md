@@ -1,6 +1,6 @@
 # Resort Map Bowl Tweaks
 
-**Version 1.1.1 - Ski-E-O Resort Map Bowl Tweaks mod**
+**Version 1.2.0 - Ski-E-O Resort Map Bowl Tweaks mod**
 
 Resort Map Bowl Tweaks changes how bowls are shown in the game's Resort Map view. It replaces their outline-based map strokes with calculated downhill centrelines and provides options for line and name-label presentation. It does not modify the resort's world geometry, save data, or trail definitions.
 
@@ -49,7 +49,7 @@ Open Settings -> Interface and look immediately below Trail Rating Style for the
 | Dash spacing | 4–60 | 15 |
 | Bowl name label style | Default, Inverted, Box | Default |
 
-The dash controls are disabled when the line style is Solid or Hidden. Press the game's Apply button to save all four options to the INI. Leaving Settings without applying discards unapplied mod changes. To see new map styling, open or rebuild Resort Map after applying.
+The dash controls are disabled when the line style is Solid or Hidden. The mod's controls behave like the game's own settings: changing one enables Apply, and pressing Apply saves all four options to the INI, dims the Apply button and shows the game's applied confirmation. Pressing Back with unapplied changes shows the game's "unapplied settings" prompt; Apply & Exit saves the mod's options too, and Discard reverts them. To see new map styling, open or rebuild Resort Map after applying.
 
 The game's Reset button does not currently reset the four mod settings; change them using the controls and press Apply.
 
@@ -112,7 +112,7 @@ To inspect a compatibility or styling problem, set 'debug = true', restart the g
 
 ## Known issues
 
-- On the title screen, the inserted arrow spinners may appear gold rather than the dark blue-grey used by some of the game's existing selectors. This is cosmetic.
+- The inserted spinners are styled by the game's own spinner-style routine (blue on the title screen, gold in-game). If a future game update changes that routine, the mod falls back to copying styles and the spinners may appear gold on the title screen. This is cosmetic.
 - After using the game's Settings -> Apply, opening Resort Map can sometimes require a second click. This has been reproduced with the mod disabled and is a vanilla Ski-E-O issue; ResortMapBowlTweaks does not modify the map button to work around it.
 - The UI checks for recreated Settings panels periodically, rather than hooking every possible menu-construction path. These checks do not modify the Resort Map while it is closed.
 

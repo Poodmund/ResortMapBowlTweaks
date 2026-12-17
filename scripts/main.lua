@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: 0BSD
--- ResortMapBowlTweaks v1.1.1: in-game Interface settings.
+-- ResortMapBowlTweaks v1.2.0: in-game Interface settings.
 -- The four visual options are committed only through the game's Apply action.
 -- The native component reloads the committed INI before rebuilding Resort Map.
 
@@ -12,7 +12,8 @@ local ticks = 0
 local backend = "none"
 local installed, sessions, pending_apply = {}, {}, {}
 local active_panel_key = nil
-local hooks = { apply=false, back=false, reset=false }
+local hooks = { apply=false, back=false, reset=false,
+    confirm0=false, confirm1=false, confirm2=false }
 local hook_attempts = 0
 
 local definitions = {
@@ -409,9 +410,19 @@ local function reference_parts(native,vbox)
     return {border=border,horizontal=horizontal,label_size=label_size,
         label=text,choice_size=size,choice=native}
 end
-local function decorate_row(part,reference)
+local function decorate_row(part,reference,native_styled)
     if not reference then return 0 end
     local count=0
+    if native_styled then
+        -- The game's own spinner style helper already styled the selector.
+        count=count+copy_props(part.border,reference.border,{"Brush","BrushColor","Padding","ContentColorAndOpacity"})
+        count=count+copy_props(part.label,reference.label,{"Font","ColorAndOpacity","ShadowOffset","ShadowColorAndOpacity","Justification","AutoWrapText"})
+        count=count+copy_props(part.label_size,reference.label_size,{"WidthOverride","HeightOverride","MinDesiredWidth","MinDesiredHeight","MaxDesiredWidth","MaxDesiredHeight",
+            "bOverride_WidthOverride","bOverride_HeightOverride","bOverride_MinDesiredWidth","bOverride_MinDesiredHeight","bOverride_MaxDesiredWidth","bOverride_MaxDesiredHeight"})
+        count=count+copy_props(part.choice_size,reference.choice_size,{"WidthOverride","HeightOverride","MinDesiredWidth","MinDesiredHeight","MaxDesiredWidth","MaxDesiredHeight",
+            "bOverride_WidthOverride","bOverride_HeightOverride","bOverride_MinDesiredWidth","bOverride_MinDesiredHeight","bOverride_MaxDesiredWidth","bOverride_MaxDesiredHeight"})
+        return count, true
+    end
     count=count+copy_props(part.border,reference.border,{"Brush","BrushColor","Padding","ContentColorAndOpacity"})
     count=count+copy_props(part.label,reference.label,{"Font","ColorAndOpacity","ShadowOffset","ShadowColorAndOpacity","Justification","AutoWrapText"})
     count=count+copy_props(part.label_size,reference.label_size,{"WidthOverride","HeightOverride","MinDesiredWidth","MinDesiredHeight","MaxDesiredWidth","MaxDesiredHeight",
@@ -430,6 +441,24 @@ local function copy_selector_early(choice,reference)
     if not reference or not valid(reference.choice) then return 0,"no_reference" end
     return copy_props(choice,reference.choice,selector_style_fields),"not_attempted"
 end
+-- Settings spinners get two palette flags from their menu (blue on the title
+-- screen, gold in-game) and are then styled by a native helper. Those flags are
+-- not reflected, so the native DLL performs that step on request.
+local function style_spinner_natively(choice,reference)
+    local bridge=rawget(_G,"ResortMapBowlTweaks_StyleSpinner")
+    if type(bridge)~="function" then return false,"bridge_unavailable" end
+    if not reference or not valid(reference.choice) or not valid(choice) then
+        return false,"no_reference"
+    end
+    local choice_address=safe(function() return choice:GetAddress() end)
+    local reference_address=safe(function() return reference.choice:GetAddress() end)
+    if type(choice_address)~="number" or type(reference_address)~="number" then
+        return false,"no_address"
+    end
+    local ok,result=pcall(bridge,choice_address,reference_address)
+    if not ok then return false,"bridge_error: "..tostring(result) end
+    return result==true, result==true and "native_helper" or "native_rejected"
+end
 local function copy_slot_properties(dst,src)
     return copy_props(dst,src,{"Padding","Size","HorizontalAlignment","VerticalAlignment"})
 end
@@ -444,7 +473,12 @@ local function new_row(tree, native_class, fallback_class, reference, def, init)
     if not (border and horizontal and label_size and choice_size and label and choice) then
         return nil,"construction_failed"
     end
-    local early_copied,early_setter=copy_selector_early(choice,reference)
+    local native_styled,native_status=style_spinner_natively(choice,reference)
+    local early_copied,early_setter=0,native_status
+    if not native_styled then
+        early_copied,early_setter=copy_selector_early(choice,reference)
+        early_setter=early_setter.."("..native_status..")"
+    end
     local ok,err=pcall(function()
         label:SetText(FText(def.label))
         for _,value in ipairs(def.values) do choice:AddOption(value) end
@@ -459,7 +493,7 @@ local function new_row(tree, native_class, fallback_class, reference, def, init)
     local part={border=border,horizontal=horizontal,label_size=label_size,
         choice_size=choice_size,label=label,choice=choice,def=def,last_value=init,
         style_early_copied=early_copied,style_early_setter=early_setter}
-    part.style_properties,part.style_refreshed=decorate_row(part,reference)
+    part.style_properties,part.style_refreshed=decorate_row(part,reference,native_styled)
     -- HorizontalBox slots control Fill/Auto sizing and alignment. Copying only
     -- SizeBox WidthOverride gives a visually narrower dropdown than the game row.
     part.horizontal_slot_properties=0
@@ -510,10 +544,25 @@ local function enable_apply(rec,source)
             ..(ok and "" or " error="..tostring(err)))
     end
 end
+-- Vanilla Settings rows call their panel's HandleAnyComboChanged, which marks
+-- the panel as needing Apply and the menu as dirty. Without that native flag the
+-- game's Apply returns early (no button dimming or "applied" toast) and Back
+-- does not offer its "unapplied settings" prompt.
+local SELECT_INFO_MOUSE_CLICK=2
+local function mark_menu_dirty(rec,value,source)
+    if not valid(rec.panel) then return false end
+    local ok,err=pcall(function()
+        rec.panel:HandleAnyComboChanged(value,SELECT_INFO_MOUSE_CLICK)
+    end)
+    report("NATIVE_DIRTY: source="..source.." menu="..rec.menu_key
+        .." ok="..tostring(ok)..(ok and "" or " error="..tostring(err)))
+    return ok
+end
 local function capture(rec,source)
     if not rec or not valid(rec.container) or not valid(parent(rec.container)) then return end
     local session=new_session(rec.menu,rec.menu_key)
     local changed=false
+    local changed_value=nil
     for _,def in ipairs(definitions) do
         local part=rec.parts[def.key]
         if part and valid(part.choice) then
@@ -527,6 +576,7 @@ local function capture(rec,source)
                             .." to="..value)
                         session.draft[def.key]=value
                         changed=true
+                        changed_value=value
                     end
                 end
             end
@@ -541,8 +591,12 @@ local function capture(rec,source)
             end
         end
         report("PENDING: dirty="..tostring(dirty(session)).." "..describe(session.draft))
+        -- Also runs from the Apply pre-hook, so a change made just before
+        -- clicking Apply is still seen by the native Apply that follows.
+        session.native_dirty=mark_menu_dirty(rec,changed_value,source) or session.native_dirty
     end
-    enable_apply(rec,source)
+    -- Fallback only: if the native call failed, keep the button usable.
+    if not session.native_dirty then enable_apply(rec,source) end
 end
 local function discard(key,reason)
     local session=sessions[key]
@@ -550,6 +604,7 @@ local function discard(key,reason)
     local old=describe(session.draft)
     session.draft=copy_values(committed)
     session.closed=true
+    session.native_dirty=false
     sync_widgets(record_for_menu(key),committed)
     report("DISCARD: source="..reason.." menu="..key
         .." previous="..old.." restored="..describe(committed))
@@ -567,9 +622,7 @@ local function attach_rows(source)
     local panel,vbox,native,menu=candidate.panel,candidate.vbox,candidate.native,candidate.menu
     local key=full_name(panel)
     local menu_key=full_name(menu)
-    if install_hooks and (not hooks.apply or not hooks.back or not hooks.reset) then
-        install_hooks("menu_ready")
-    end
+    if install_hooks then install_hooks("menu_ready") end
     local existing=installed[key]
     if existing and valid(existing.container)
         and full_name(parent(existing.container))==full_name(vbox) then
@@ -739,12 +792,16 @@ local function on_apply_pre(Context)
         report("APPLY_PRE: menu="..key.." pending="..describe(session.draft))
     end
 end
+local commit_intent
 local function on_apply_post(Context)
     local menu,key=hook_menu(Context)
     if not key then return end
     local intent=pending_apply[key]
     pending_apply[key]=nil
     if not intent then return end
+    commit_intent(key,intent,"apply_button")
+end
+commit_intent=function(key,intent,source)
     for _,def in ipairs(definitions) do
         if not allowed[def.key][intent[def.key]] then
             report("APPLY_ABORT: invalid="..def.key)
@@ -772,22 +829,79 @@ local function on_apply_post(Context)
     for k,session in pairs(sessions) do
         session.draft=copy_values(committed)
         session.closed=k~=key
+        session.native_dirty=false
         sync_widgets(record_for_menu(k),committed)
     end
-    report("APPLY_COMMIT: menu="..key.." previous="..before
+    report("APPLY_COMMIT: source="..source.." menu="..key.." previous="..before
         .." committed="..describe(committed)
         .." (saved to INI; native DLL reloads on Resort Map rebuild)")
 end
+-- After the native Apply, ApplyButton is disabled and ToastNote is shown
+-- (HitTestInvisible) for two seconds. After the prompt's Discard, ApplyButton
+-- is disabled and ToastNote is collapsed. While editing, ApplyButton is enabled.
+local VISIBLE_STATES={[0]=true,[3]=true,[4]=true}
+local function apply_evidence(menu)
+    -- Avoid "a and b or nil": GetIsEnabled() legitimately returns false.
+    local enabled,visibility=nil,nil
+    local button=property(menu,"ApplyButton")
+    if valid(button) then enabled=safe(function() return button:GetIsEnabled() end) end
+    local toast=property(menu,"ToastNote")
+    if valid(toast) then visibility=safe(function() return toast:GetVisibility() end) end
+    return enabled,visibility
+end
+-- Decide what happened to pending mod changes after the unsaved-settings
+-- prompt, or when the menu has closed. "Apply & Exit" applies natively without
+-- calling OnApplyClicked, so the outcome is read from the menu's own state.
+local function resolve_menu_outcome(key,source,closing)
+    local session=sessions[key]
+    if not session or session.closed then return nil end
+    local enabled,visibility=apply_evidence(session.menu)
+    if enabled==true and not closing then
+        report("PROMPT_KEEP_EDITING: source="..source.." menu="..key)
+        return "kept"
+    end
+    if enabled==false and VISIBLE_STATES[visibility] then
+        commit_intent(key,copy_values(session.draft),source)
+        if closing then session.closed=true end
+        return "applied"
+    end
+    discard(key,source)
+    return "discarded"
+end
 local function on_back_pre(Context)
+    local menu,key=hook_menu(Context)
+    if not key or pending_apply[key] then return end
+    -- A dirty menu shows "You have unapplied settings. Apply them?" instead of
+    -- closing; keep the mod draft until that prompt is answered.
+    local enabled=apply_evidence(menu)
+    if enabled==true then
+        local rec=record_for_menu(key)
+        if rec then capture(rec,"back_prompt") end
+        report("BACK_PROMPT_EXPECTED: menu="..key.." pending="..describe(sessions[key] and sessions[key].draft))
+        return
+    end
+    discard(key,"back_button")
+end
+local function on_confirm_pre(Context)
     local _,key=hook_menu(Context)
-    if key and not pending_apply[key] then discard(key,"back_button") end
+    local rec=key and record_for_menu(key) or nil
+    if rec then capture(rec,"unsaved_prompt") end
+end
+local function on_confirm_post(Context)
+    local _,key=hook_menu(Context)
+    if key then resolve_menu_outcome(key,"unsaved_prompt",false) end
 end
 local function on_reset_pre(Context)
     local _,key=hook_menu(Context)
     if key then report("RESET_OBSERVED: menu="..key.." mod values unchanged") end
 end
+local CONFIRM_PATH="/Script/SkiResortSimulator.MenuScreenWidget:HandleConfirmButton"
+local function all_hooks_ready()
+    for _,ready in pairs(hooks) do if not ready then return false end end
+    return true
+end
 install_hooks=function(source)
-    if hooks.apply and hooks.back and hooks.reset then return end
+    if all_hooks_ready() then return end
     if type(RegisterHook)~="function" or hook_attempts>=3 then return end
     hook_attempts=hook_attempts+1
     local function try_hook(which,path,pre,post)
@@ -803,6 +917,10 @@ install_hooks=function(source)
     try_hook("apply",MENU_PATH.."OnApplyClicked",on_apply_pre,on_apply_post)
     try_hook("back",MENU_PATH.."OnBackButtonClicked",on_back_pre,nil)
     try_hook("reset",MENU_PATH.."OnResetClicked",on_reset_pre,nil)
+    -- Unsaved-settings prompt buttons (Keep Editing / Discard / Apply & Exit).
+    for i=0,2 do
+        try_hook("confirm"..i,CONFIRM_PATH..i,on_confirm_pre,on_confirm_post)
+    end
 end
 local function monitor_tick()
     ticks=ticks+1
@@ -817,7 +935,11 @@ local function monitor_tick()
         local previous=installed[active_panel_key]
         if previous and valid(previous.menu)
             and safe(function() return previous.menu:IsInViewport() end)==false then
-            if not pending_apply[previous.menu_key] then discard(previous.menu_key,"viewport_exit") end
+            if not pending_apply[previous.menu_key] then
+                -- Commit if the menu closed through the game's Apply & Exit;
+                -- otherwise discard the unapplied mod draft.
+                resolve_menu_outcome(previous.menu_key,"viewport_exit",true)
+            end
             active_panel_key=nil
         end
     end
@@ -857,7 +979,7 @@ local function start_monitor()
     report("MONITOR: backend="..backend.." interval_ms="..monitor_interval_ms)
 end
 -- UI is installed automatically. No development hotkeys are registered.
-print(PREFIX .. "v1.1.1 Settings UI loading\n")
-report("v1.1.1 loaded: Interface settings and Apply-only INI persistence")
+print(PREFIX .. "v1.2.0 Settings UI loading\n")
+report("v1.2.0 loaded: Interface settings and Apply-only INI persistence")
 install_hooks("startup")
 start_monitor()
