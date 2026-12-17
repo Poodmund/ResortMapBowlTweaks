@@ -1,6 +1,6 @@
 # Resort Map Bowl Tweaks
 
-**Version 1.2.0 - Ski-E-O Resort Map Bowl Tweaks mod**
+**Version 1.3.0 - Ski-E-O Resort Map Bowl Tweaks mod**
 
 Resort Map Bowl Tweaks changes how bowls are shown in the game's Resort Map view. It replaces their outline-based map strokes with calculated downhill centrelines and provides options for line and name-label presentation. It does not modify the resort's world geometry, save data, or trail definitions.
 
@@ -60,7 +60,7 @@ The game's Reset button does not currently reset the four mod settings; change t
 - A compatible **RE-UE4SS** native C++ mod environment, including **MinHook**, for compiling this source.
 - A configured CMake project exposing the 'BowlMapDiagnostic' target (or an equivalent project configured to build this source).
 
-The mod searches the running executable's code sections for five unique native-function signatures and checks twelve machine-instruction layout invariants before installing hooks. It also checks selected native record data at runtime. These precautions reduce dependence on fixed function addresses, but they do not guarantee compatibility with a future game update. The mod can deliberately decline to install hooks if code signatures or layout evidence differ. Internal Unreal and game structure layouts still require a compatible build.
+The mod searches the running executable's code sections for five unique native-function signatures and checks twelve machine-instruction layout invariants before installing hooks. It also checks selected native record data at runtime. These precautions reduce dependence on fixed function addresses, but they do not guarantee compatibility with a future game update. The mod can deliberately decline to install hooks if code signatures or layout evidence differ. The Unreal Engine widget layouts used for label styling are read from the game's reflection data at startup, and label styling turns itself off (leaving the map lines working) if they do not match what it expects. The game's own native map structures still require a compatible build.
 
 **Tested game build:** CL9750 (v1.1.0 supported CL8239)
 
@@ -88,8 +88,8 @@ Edit 'ResortMapBowlTweaks.ini' and restart the game. The shipped defaults are **
 | Option | Values | Default | Effect |
 | --- | --- | --- | --- |
 | `lines` | `dashed`, `solid`, `hidden` | `dashed` | Bowl-centreline stroke mode. |
-| `dash_length` | 3–30 | `7` | Ink-segment length in dashed mode. |
-| `gap_length` | 4–60 | `15` | Gap length in dashed mode. |
+| `dash_length` | 3–30 | `7` | Ink-segment length in dashed mode. Decimals are allowed here; Settings shows the nearest whole number. |
+| `gap_length` | 4–60 | `15` | Gap length in dashed mode. Decimals are allowed here; Settings shows the nearest whole number. |
 | `trail_name_text` | `default`, `inverted`, `box` | `default` | Bowl name-label style. |
 | `light_color` | `#RRGGBB` | `#EFE7D4` | Light label colour. |
 | `dark_color` | `#RRGGBB` | `#26262B` | Dark label colour. |
@@ -114,7 +114,8 @@ To inspect a compatibility or styling problem, set 'debug = true', restart the g
 
 - The inserted spinners are styled by the game's own spinner-style routine (blue on the title screen, gold in-game). If a future game update changes that routine, the mod falls back to copying styles and the spinners may appear gold on the title screen. This is cosmetic.
 - After using the game's Settings -> Apply, opening Resort Map can sometimes require a second click. This has been reproduced with the mod disabled and is a vanilla Ski-E-O issue; ResortMapBowlTweaks does not modify the map button to work around it.
-- The UI checks for recreated Settings panels periodically, rather than hooking every possible menu-construction path. These checks do not modify the Resort Map while it is closed.
+- The Settings UI reads the inserted spinners twice a second while Settings is open, rather than reacting to each change instantly. Back and Apply read them again first, so no change is missed.
+- The game's Reset button resets only the vanilla settings on the current tab, not the mod's options.
 
 ## Distribution
 

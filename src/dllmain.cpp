@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: 0BSD
-// Ski-E-O ResortMapBowlTweaks v1.2.0
+// Ski-E-O ResortMapBowlTweaks v1.3.0
 // Customises bowl centreline strokes and name labels in the Resort Map view.
 
 #include <Windows.h>
@@ -34,6 +34,7 @@
 #include <string>
 #include <unordered_set>
 #include <unordered_map>
+#include <optional>
 #include <cwctype>
 
 namespace {
@@ -143,9 +144,7 @@ RC::Unreal::UClass* g_canvasPanelClass = nullptr;
 RC::Unreal::UClass* g_canvasSlotClass = nullptr;
 RC::Unreal::UClass* g_borderClass = nullptr;
 RC::Unreal::UClass* g_contentWidgetClass = nullptr;
-RC::Unreal::UFunction* g_setTextFn = nullptr;
 RC::Unreal::UFunction* g_getParentFn = nullptr;
-RC::Unreal::UFunction* g_setVisibilityFn = nullptr;
 RC::Unreal::UFunction* g_canvasAddChildFn = nullptr;
 RC::Unreal::UFunction* g_borderSetContentFn = nullptr;
 RC::Unreal::UFunction* g_borderSetBrushFn = nullptr;
@@ -159,6 +158,31 @@ RC::Unreal::UFunction* g_setFontFn = nullptr;
 RC::Unreal::UFunction* g_setColorFn = nullptr;
 RC::Unreal::UFunction* g_getChildrenCountFn = nullptr;
 RC::Unreal::UFunction* g_getChildAtFn = nullptr;
+
+// Engine (UMG/Slate) layouts used by label styling. They are read from the
+// game's reflection data at startup instead of being hard-coded, and label
+// styling stays off unless every lookup and parameter-size check passes.
+struct EngineLayout {
+    bool ready = false;
+    std::size_t userWidgetTree = 0;     // UUserWidget::WidgetTree
+    std::size_t widgetTreeRoot = 0;     // UWidgetTree::RootWidget
+    std::size_t widgetSlot = 0;         // UWidget::Slot
+    std::size_t slotLayout = 0;         // UCanvasPanelSlot::LayoutData
+    std::size_t slotLayoutSize = 0;
+    std::size_t slotAutoSize = 0;       // UCanvasPanelSlot::bAutoSize
+    std::size_t slotZOrder = 0;         // UCanvasPanelSlot::ZOrder
+    std::size_t fontSize = 0;           // FSlateFontInfo
+    std::size_t fontOutlineSize = 0;    // Font.OutlineSettings.OutlineSize
+    std::size_t fontOutlineColor = 0;   // Font.OutlineSettings.OutlineColor
+    std::size_t brushSize = 0;          // FSlateBrush
+    std::size_t brushTintColor = 0;     // Brush.TintColor.SpecifiedColor
+    std::size_t brushTintRule = 0;      // Brush.TintColor.ColorUseRule
+    std::size_t brushDrawAs = 0;        // Brush.DrawAs
+    std::size_t brushCornerRadii = 0;   // Brush.OutlineSettings.CornerRadii
+    std::size_t brushCornerRadiiSize = 0;
+    std::size_t brushOutlineWidth = 0;  // Brush.OutlineSettings.Width
+};
+EngineLayout g_layout{};
 std::atomic<StrokeStyle> g_strokeStyle{StrokeStyle::Dashed};
 std::atomic<double> g_dashLength{7.0};
 std::atomic<double> g_gapLength{15.0};
@@ -678,6 +702,82 @@ DefaultIniStatus create_default_ini_if_missing(const std::filesystem::path& path
     return DefaultIniStatus::Created;
 }
 
+// One INI reader for startup and live reload, following the same rules as the
+// Lua Settings UI: ';' starts a comment anywhere on a line, '#' only at the
+// start of a line (so #RRGGBB colours survive), keys are read before any
+// section header or inside [ResortMap], and the last assignment wins.
+using IniEntries = std::unordered_map<std::string, std::string>;
+
+bool read_ini_entries(const std::filesystem::path& path, IniEntries& entries) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return false;
+    std::string line;
+    std::size_t total = 0;
+    bool inSection = true;
+    while (std::getline(input, line)) {
+        total += line.size() + 1;
+        if (line.size() > 8192 || total > 262144) return false;
+        const auto comment = line.find(';');
+        if (comment != std::string::npos) line.resize(comment);
+        line = lower_trim(line);
+        if (line.empty() || line.front() == '#') continue;
+        if (line.front() == '[') {
+            if (line.size() >= 2 && line.back() == ']')
+                inSection = lower_trim(line.substr(1, line.size() - 2)) == "resortmap";
+            continue;
+        }
+        if (!inSection) continue;
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const auto key = lower_trim(line.substr(0, eq));
+        if (key.empty() || !std::all_of(key.begin(), key.end(), [](char c) {
+                return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }))
+            continue;
+        entries[key] = lower_trim(line.substr(eq + 1));
+    }
+    return !input.bad();
+}
+
+const std::string* ini_value(const IniEntries& entries, const char* key) {
+    const auto found = entries.find(key);
+    return found == entries.end() ? nullptr : &found->second;
+}
+
+std::optional<bool> parse_flag(const std::string& value) {
+    if (value == "true" || value == "1" || value == "yes") return true;
+    if (value == "false" || value == "0" || value == "no") return false;
+    return std::nullopt;
+}
+
+std::optional<StrokeStyle> parse_stroke_style(const std::string& value) {
+    if (value == "dashed") return StrokeStyle::Dashed;
+    if (value == "solid") return StrokeStyle::Solid;
+    if (value == "hidden") return StrokeStyle::Hidden;
+    return std::nullopt;
+}
+
+std::optional<TextStyle> parse_text_style(const std::string& value) {
+    if (value == "default" || value == "yellow") return TextStyle::Default;
+    if (value == "inverted") return TextStyle::Inverted;
+    if (value == "box") return TextStyle::WhitePlate;
+    return std::nullopt;
+}
+
+// The whole value must be a finite number within range (so "7abc" is invalid).
+std::optional<double> parse_length(const std::string& value, double low, double high) {
+    try {
+        std::size_t used = 0;
+        const double number = std::stod(value, &used);
+        if (used != value.size() || !std::isfinite(number) ||
+            number < low || number > high) return std::nullopt;
+        return number;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+constexpr double kDashMin = 3.0, kDashMax = 30.0, kGapMin = 4.0, kGapMax = 60.0;
+
 // Load all settings at startup. The four UI-controlled visual options are
 // subsequently reloaded before Resort Map rebuilds if the INI changes.
 void load_mod_settings() {
@@ -698,87 +798,62 @@ void load_mod_settings() {
     }
     const auto path = g_modDirectory / L"ResortMapBowlTweaks.ini";
     const auto iniStatus = create_default_ini_if_missing(path);
-    std::ifstream in(path);
-    if (!in) {
+    IniEntries entries;
+    if (!read_ini_entries(path, entries)) {
         write_status("WARNING: Cannot read or create " + path.string() +
                      "; compiled defaults used.");
         return;
     }
-    // Read debug first, regardless of its position in the INI. Do not create
-    // the logs folder, open a log file, or write anything unless enabled.
-    std::vector<std::string> iniLines;
-    std::string line;
-    while (std::getline(in, line)) iniLines.push_back(line);
-    for (auto entry : iniLines) {
-        const auto comment = entry.find(';');
-        if (comment != std::string::npos) entry.resize(comment);
-        entry = lower_trim(entry);
-        if (entry.empty() || entry.front() == '#') continue;
-        const auto eq = entry.find('=');
-        if (eq == std::string::npos) continue;
-        if (lower_trim(entry.substr(0, eq)) != "debug") continue;
-        const auto value = lower_trim(entry.substr(eq + 1));
-        g_debugEnabled.store(value == "true" || value == "1" || value == "yes",
-                             std::memory_order_relaxed);
-    }
+    // Read debug first. Do not create the logs folder, open a log file, or
+    // write anything unless it is enabled.
+    if (const auto* debug = ini_value(entries, "debug"))
+        g_debugEnabled.store(parse_flag(*debug).value_or(false), std::memory_order_relaxed);
     if (g_debugEnabled.load(std::memory_order_relaxed)) {
         const auto logPath = output_path(L"ResortMapBowlTweaks.log");
         if (!logPath.empty()) {
             std::lock_guard<std::mutex> guard(g_logMutex);
             std::ofstream reset(logPath, std::ios::trunc);
-            if (reset) reset << "ResortMapBowlTweaks 1.2.0\n";
+            if (reset) reset << "ResortMapBowlTweaks 1.3.0\n";
         }
         if (iniStatus == DefaultIniStatus::Created)
             write_status("Created default INI: " + path.string());
     }
-    for (auto line : iniLines) {
-        // ';' starts an inline comment. '#' starts a full-line comment,
-        // but is otherwise part of a colour value such as #EFE7D4.
-        const auto comment = line.find(';');
-        if (comment != std::string::npos) line.resize(comment);
-        line = lower_trim(line);
-        if (line.empty() || line.front() == '#') continue;
-        const auto eq = line.find('=');
-        if (eq == std::string::npos || line.empty() || line.front() == '[') continue;
-        const std::string key = lower_trim(line.substr(0, eq));
-        const std::string val = lower_trim(line.substr(eq + 1));
-        if (key == "debug") {
-            continue; // Already read on the first pass.
-        } else if (key == "id_label_style") {
-            if (val == "true" || val == "1" || val == "yes") g_idLabelStyleEnabled = true;
-            else if (val == "false" || val == "0" || val == "no") g_idLabelStyleEnabled = false;
-            else write_status("WARNING: Invalid id_label_style value: " + val);
-        } else if (key == "lines") {
-            if (val == "dashed") g_strokeStyle = StrokeStyle::Dashed;
-            else if (val == "solid") g_strokeStyle = StrokeStyle::Solid;
-            else if (val == "hidden") g_strokeStyle = StrokeStyle::Hidden;
-            else write_status("WARNING: Invalid lines setting: " + val);
-        } else if (key == "trail_name_text") {
-            if (val == "default" || val == "yellow") g_textStyle = TextStyle::Default;
-            else if (val == "inverted") g_textStyle = TextStyle::Inverted;
-            else if (val == "box") g_textStyle = TextStyle::WhitePlate;
-            else write_status("WARNING: Invalid trail_name_text setting: " + val);
-        } else if (key == "light_color" || key == "dark_color" ||
-                   key == "light_colour" || key == "dark_colour") {
-            std::array<float, 4> parsed{};
-            if (!parse_hex_rgb(val, parsed)) {
-                write_status("WARNING: Invalid " + key + " value: " + val +
-                             " (expected #RRGGBB)");
-            } else if (key == "light_color" || key == "light_colour") {
-                g_lightColor = parsed;
-                g_lightHex = val;
-            } else {
-                g_darkColor = parsed;
-                g_darkHex = val;
-            }
-        } else if (key == "dash_length" || key == "gap_length") {
-            try {
-                const double n = std::stod(val);
-                if (!std::isfinite(n)) continue;
-                if (key == "dash_length" && n >= 3 && n <= 30) g_dashLength = n;
-                else if (key == "gap_length" && n >= 4 && n <= 60) g_gapLength = n;
-                else write_status("WARNING: Out-of-range " + key + "=" + val);
-            } catch (...) { write_status("WARNING: Invalid number for " + key); }
+    const auto warn = [](const char* key, const std::string& value, const char* expected) {
+        write_status(std::string("WARNING: Invalid ") + key + " value: " + value +
+                     " (expected " + expected + ")");
+    };
+    if (const auto* v = ini_value(entries, "id_label_style")) {
+        if (const auto flag = parse_flag(*v)) g_idLabelStyleEnabled = *flag;
+        else warn("id_label_style", *v, "true or false");
+    }
+    if (const auto* v = ini_value(entries, "lines")) {
+        if (const auto style = parse_stroke_style(*v)) g_strokeStyle = *style;
+        else warn("lines", *v, "dashed, solid or hidden");
+    }
+    if (const auto* v = ini_value(entries, "trail_name_text")) {
+        if (const auto style = parse_text_style(*v)) g_textStyle = *style;
+        else warn("trail_name_text", *v, "default, inverted or box");
+    }
+    if (const auto* v = ini_value(entries, "dash_length")) {
+        if (const auto n = parse_length(*v, kDashMin, kDashMax)) g_dashLength = *n;
+        else warn("dash_length", *v, "a number from 3 to 30");
+    }
+    if (const auto* v = ini_value(entries, "gap_length")) {
+        if (const auto n = parse_length(*v, kGapMin, kGapMax)) g_gapLength = *n;
+        else warn("gap_length", *v, "a number from 4 to 60");
+    }
+    for (const char* key : {"light_color", "light_colour", "dark_color", "dark_colour"}) {
+        const auto* v = ini_value(entries, key);
+        if (!v) continue;
+        std::array<float, 4> parsed{};
+        if (!parse_hex_rgb(*v, parsed)) {
+            warn(key, *v, "#RRGGBB");
+        } else if (key[0] == 'l') {
+            g_lightColor = parsed;
+            g_lightHex = *v;
+        } else {
+            g_darkColor = parsed;
+            g_darkHex = *v;
         }
     }
     write_status("INI file: " + path.string());
@@ -812,69 +887,29 @@ bool current_ini_stamp(std::filesystem::file_time_type& timestamp,
     return !error && bytes > 0 && bytes <= 262144;
 }
 
-// Read into a local snapshot. Never publish half-written or invalid UI values.
-// This also ensures that renaming the INI during an Apply is harmless: a
-// temporarily missing file simply gets retried on the next map rebuild.
+// Read into a local snapshot. Never publish half-written or invalid UI values:
+// all four UI options must be present and valid, so a truncated INI cannot
+// partially change the live map. Renaming the INI during an Apply is harmless:
+// a temporarily missing file simply gets retried on the next map rebuild.
 bool read_visual_settings(StrokeStyle& stroke, double& dash, double& gap,
                           TextStyle& textStyle) {
-    const auto path = g_modDirectory / L"ResortMapBowlTweaks.ini";
-    std::ifstream input(path, std::ios::binary);
-    if (!input) return false;
-    stroke = g_strokeStyle.load(std::memory_order_relaxed);
-    dash = g_dashLength.load(std::memory_order_relaxed);
-    gap = g_gapLength.load(std::memory_order_relaxed);
-    textStyle = g_textStyle.load(std::memory_order_relaxed);
-    std::string line;
-    bool inSection = false;
-    bool foundSection = false;
-    unsigned int seen = 0;
-    while (std::getline(input, line)) {
-        if (line.size() > 8192) return false;
-        const auto semicolon = line.find(';');
-        if (semicolon != std::string::npos) line.resize(semicolon);
-        line = lower_trim(line);
-        if (line.empty() || line.front() == '#') continue;
-        if (line.front() == '[') {
-            inSection = line == "[resortmap]";
-            if (inSection) foundSection = true;
-            continue;
-        }
-        if (!inSection) continue;
-        const auto eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        const auto key = lower_trim(line.substr(0, eq));
-        const auto value = lower_trim(line.substr(eq + 1));
-        if (key == "lines") {
-            if (value == "dashed") stroke = StrokeStyle::Dashed;
-            else if (value == "solid") stroke = StrokeStyle::Solid;
-            else if (value == "hidden") stroke = StrokeStyle::Hidden;
-            else return false;
-            seen |= 1;
-        } else if (key == "trail_name_text") {
-            if (value == "default" || value == "yellow") textStyle = TextStyle::Default;
-            else if (value == "inverted") textStyle = TextStyle::Inverted;
-            else if (value == "box") textStyle = TextStyle::WhitePlate;
-            else return false;
-            seen |= 2;
-        } else if (key == "dash_length" || key == "gap_length") {
-            try {
-                std::size_t used = 0;
-                const double number = std::stod(value, &used);
-                if (used != value.size() || !std::isfinite(number)) return false;
-                if (key == "dash_length") {
-                    if (number < 3.0 || number > 30.0) return false;
-                    dash = number;
-                    seen |= 4;
-                } else {
-                    if (number < 4.0 || number > 60.0) return false;
-                    gap = number;
-                    seen |= 8;
-                }
-            } catch (...) { return false; }
-        }
-    }
-    // A truncated/invalid INI must not partially change the live map.
-    return !input.bad() && foundSection && seen == 15;
+    IniEntries entries;
+    if (!read_ini_entries(g_modDirectory / L"ResortMapBowlTweaks.ini", entries)) return false;
+    const auto* lines = ini_value(entries, "lines");
+    const auto* text = ini_value(entries, "trail_name_text");
+    const auto* dashText = ini_value(entries, "dash_length");
+    const auto* gapText = ini_value(entries, "gap_length");
+    if (!lines || !text || !dashText || !gapText) return false;
+    const auto parsedStroke = parse_stroke_style(*lines);
+    const auto parsedText = parse_text_style(*text);
+    const auto parsedDash = parse_length(*dashText, kDashMin, kDashMax);
+    const auto parsedGap = parse_length(*gapText, kGapMin, kGapMax);
+    if (!parsedStroke || !parsedText || !parsedDash || !parsedGap) return false;
+    stroke = *parsedStroke;
+    textStyle = *parsedText;
+    dash = *parsedDash;
+    gap = *parsedGap;
+    return true;
 }
 
 void reload_visual_settings_if_changed() {
@@ -1138,26 +1173,49 @@ void refresh_bowl_names(std::uintptr_t sourceContext) {
 
 // 'default' uses dark text with a light outline; 'inverted' uses light
 // text with a dark outline. Only identified bowl TextBlocks are modified.
+// Copy a TextBlock's current Font (FSlateFontInfo) into a parameter buffer.
+// The buffer is only passed to the reflected SetFont, which copies it properly.
+bool copy_text_font(RC::Unreal::UObject* widget, std::vector<std::byte>& font) {
+    if (!widget || !g_layout.ready) return false;
+    const auto* original = widget->GetValuePtrByPropertyNameInChain<void>(STR("Font"));
+    if (!original) return false;
+    font.assign(g_layout.fontSize, std::byte{0});
+    return safe_copy(font.data(), original, font.size());
+}
+
+void set_text_style(RC::Unreal::UObject* widget, std::vector<std::byte>& font,
+                    const std::array<float, 4>& fill) {
+    SlateColorParam colour{fill[0], fill[1], fill[2], fill[3], 0, {0,0,0}};
+    widget->ProcessEvent(g_setFontFn, font.data());
+    widget->ProcessEvent(g_setColorFn, &colour);
+}
+
+// Dark glyphs with no outline, used inside box plates.
+bool apply_plain_dark_text(RC::Unreal::UObject* widget) {
+    if (!g_setFontFn || !g_setColorFn) return false;
+    std::vector<std::byte> font;
+    if (!copy_text_font(widget, font)) return false;
+    const std::int32_t noOutline = 0;
+    std::memcpy(font.data() + g_layout.fontOutlineSize, &noOutline, sizeof(noOutline));
+    set_text_style(widget, font, g_darkColor);
+    return true;
+}
+
 bool apply_outlined_map_text(std::uintptr_t ptr, bool inverted) {
     if (!ptr || !g_textBlockClass || !g_setFontFn || !g_setColorFn) return false;
     auto* widget = reinterpret_cast<RC::Unreal::UObject*>(ptr);
     if (!widget->IsA(g_textBlockClass)) return false;
 
-    auto* originalFont = widget->GetValuePtrByPropertyNameInChain<void>(STR("Font"));
-    if (!originalFont) return false;
-    alignas(16) std::array<std::byte, 0x60> font{};
-    if (!safe_copy(font.data(), originalFont, font.size())) return false;
+    std::vector<std::byte> font;
+    if (!copy_text_font(widget, font)) return false;
     std::int32_t outlineSize = 0;
-    std::memcpy(&outlineSize, font.data() + 0x10, sizeof(outlineSize));
+    std::memcpy(&outlineSize, font.data() + g_layout.fontOutlineSize, sizeof(outlineSize));
     if (outlineSize < 0 || outlineSize > 16) return false;
     outlineSize = std::max(outlineSize, 2);
-    std::memcpy(font.data() + 0x10, &outlineSize, sizeof(outlineSize));
+    std::memcpy(font.data() + g_layout.fontOutlineSize, &outlineSize, sizeof(outlineSize));
     const auto& outline = inverted ? g_darkColor : g_lightColor;
-    std::memcpy(font.data() + 0x20, outline.data(), sizeof(float) * 4);
-    const auto& fill = inverted ? g_lightColor : g_darkColor;
-    SlateColorParam textColour{fill[0], fill[1], fill[2], fill[3], 0, {0,0,0}};
-    widget->ProcessEvent(g_setFontFn, font.data());
-    widget->ProcessEvent(g_setColorFn, &textColour);
+    std::memcpy(font.data() + g_layout.fontOutlineColor, outline.data(), sizeof(float) * 4);
+    set_text_style(widget, font, inverted ? g_lightColor : g_darkColor);
     return true;
 }
 
@@ -1193,26 +1251,25 @@ RC::Unreal::UObject* create_plate_widget(RC::Unreal::UClass* klass,
 // two concentric borders implement a thin dark edge without relying on
 // potentially platform-specific SlateBrushOutlineSettings behaviour.
 bool set_plate_brush(RC::Unreal::UObject* border, bool black) {
-    if (!border || !g_borderSetBrushFn) return false;
+    if (!border || !g_borderSetBrushFn || !g_layout.ready) return false;
     const auto* original = border->GetValuePtrByPropertyNameInChain<void>(STR("Background"));
     if (!original) return false;
-    alignas(16) std::array<std::byte, 0xB0> brush{};
+    std::vector<std::byte> brush(g_layout.brushSize);
     if (!safe_copy(brush.data(), original, brush.size())) return false;
-    brush[0x1C] = std::byte{4}; // ESlateBrushDrawType::RoundedBox
+    brush[g_layout.brushDrawAs] = std::byte{4}; // ESlateBrushDrawType::RoundedBox
     const auto& rgb = black ? g_darkColor : g_lightColor;
     const LinearColorParam tint{rgb[0], rgb[1], rgb[2], rgb[3]};
-    std::memcpy(brush.data() + 0x08, &tint, sizeof(tint));
-    brush[0x18] = std::byte{0}; // ESlateColorStylingMode::UseColor_Specified
-    std::memset(brush.data() + 0x40, 0, 0x20); // square corners
+    std::memcpy(brush.data() + g_layout.brushTintColor, &tint, sizeof(tint));
+    brush[g_layout.brushTintRule] = std::byte{0}; // ESlateColorStylingMode::UseColor_Specified
+    std::memset(brush.data() + g_layout.brushCornerRadii, 0, g_layout.brushCornerRadiiSize); // square corners
     const float noExtraOutline = 0.f;
-    std::memcpy(brush.data() + 0x74, &noExtraOutline, sizeof(noExtraOutline));
+    std::memcpy(brush.data() + g_layout.brushOutlineWidth, &noExtraOutline, sizeof(noExtraOutline));
     border->ProcessEvent(g_borderSetBrushFn, brush.data());
     return true;
 }
 
 struct BoxResult {
     bool success = false;
-    int canvasDepth = 0;
     std::string method;
     std::string failure;
 };
@@ -1228,7 +1285,7 @@ bool set_content_checked(RC::Unreal::UObject* host, RC::Unreal::UFunction* fn,
 
 BoxResult apply_boxed_map_text(RC::Unreal::UObject* textWidget) {
     BoxResult result{};
-    if (!textWidget || !g_borderClass || !g_getParentFn ||
+    if (!textWidget || !g_layout.ready || !g_borderClass || !g_getParentFn ||
         !g_borderSetContentFn || !g_borderSetBrushFn ||
         !g_borderSetPaddingFn || !g_setFontFn || !g_setColorFn ||
         !g_contentWidgetClass || !g_contentSetContentFn) {
@@ -1250,19 +1307,10 @@ BoxResult apply_boxed_map_text(RC::Unreal::UObject* textWidget) {
         textWidget->ProcessEvent(g_getParentFn, &currentParent);
         if (reinterpret_cast<std::uintptr_t>(currentParent) == cachedInnerBorder &&
             currentParent->IsA(g_borderClass)) {
-            auto* oldFont = textWidget->GetValuePtrByPropertyNameInChain<void>(STR("Font"));
-            if (!oldFont) { result.failure = "cached_font_missing"; return result; }
-            alignas(16) std::array<std::byte, 0x60> cachedFont{};
-            if (!safe_copy(cachedFont.data(), oldFont, cachedFont.size())) {
-                result.failure = "cached_font_copy_failed";
+            if (!apply_plain_dark_text(textWidget)) {
+                result.failure = "cached_font_unavailable";
                 return result;
             }
-            const std::int32_t zero = 0;
-            std::memcpy(cachedFont.data() + 0x10, &zero, sizeof(zero));
-            SlateColorParam darkText{g_darkColor[0], g_darkColor[1],
-                                     g_darkColor[2], g_darkColor[3], 0, {0,0,0}};
-            textWidget->ProcessEvent(g_setFontFn, cachedFont.data());
-            textWidget->ProcessEvent(g_setColorFn, &darkText);
             result.success = true;
             result.method = "already_wrapped";
             return result;
@@ -1271,18 +1319,11 @@ BoxResult apply_boxed_map_text(RC::Unreal::UObject* textWidget) {
         g_platedTextBlocks.erase(labelAddress);
     }
 
-    auto* originalFont = textWidget->GetValuePtrByPropertyNameInChain<void>(STR("Font"));
-    if (!originalFont) {
-        result.failure = "text_font_missing";
+    std::vector<std::byte> fontCheck;
+    if (!copy_text_font(textWidget, fontCheck)) {
+        result.failure = "text_font_unavailable";
         return result;
     }
-    alignas(16) std::array<std::byte, 0x60> font{};
-    if (!safe_copy(font.data(), originalFont, font.size())) {
-        result.failure = "font_copy_failed";
-        return result;
-    }
-    const std::int32_t noGlyphOutline = 0;
-    std::memcpy(font.data() + 0x10, &noGlyphOutline, sizeof(noGlyphOutline));
 
     RC::Unreal::UObject* parent = nullptr;
     textWidget->ProcessEvent(g_getParentFn, &parent);
@@ -1332,16 +1373,17 @@ BoxResult apply_boxed_map_text(RC::Unreal::UObject* textWidget) {
             return result;
         }
         std::uintptr_t oldSlot = 0;
-        if (!read_at(labelAddress + 0x30, oldSlot) || !oldSlot ||
+        if (!read_at(labelAddress + g_layout.widgetSlot, oldSlot) || !oldSlot ||
             !reinterpret_cast<RC::Unreal::UObject*>(oldSlot)->IsA(g_canvasSlotClass)) {
             result.failure = "label_canvas_slot_missing";
             return result;
         }
-        std::array<std::byte, 0x40> layout{};
+        std::vector<std::byte> layout(g_layout.slotLayoutSize);
         std::uint8_t autoSize = 0;
         std::int32_t zOrder = 0;
-        if (!safe_copy(layout.data(), reinterpret_cast<void*>(oldSlot + 0x38), layout.size()) ||
-            !read_at(oldSlot + 0x78, autoSize) || !read_at(oldSlot + 0x7C, zOrder)) {
+        if (!safe_copy(layout.data(), reinterpret_cast<void*>(oldSlot + g_layout.slotLayout), layout.size()) ||
+            !read_at(oldSlot + g_layout.slotAutoSize, autoSize) ||
+            !read_at(oldSlot + g_layout.slotZOrder, zOrder)) {
             result.failure = "canvas_slot_read_failed";
             return result;
         }
@@ -1408,10 +1450,7 @@ BoxResult apply_boxed_map_text(RC::Unreal::UObject* textWidget) {
 
     // Update the ORIGINAL UTextBlock. The game keeps its UObject pointer,
     // name, font metrics and text properties; only the parent is a UBorder.
-    SlateColorParam darkText{g_darkColor[0], g_darkColor[1],
-                             g_darkColor[2], g_darkColor[3], 0, {0,0,0}};
-    textWidget->ProcessEvent(g_setFontFn, font.data());
-    textWidget->ProcessEvent(g_setColorFn, &darkText);
+    apply_plain_dark_text(textWidget);
     {
         std::lock_guard<std::mutex> lock(g_plateMutex);
         g_platedTextBlocks[labelAddress] = reinterpret_cast<std::uintptr_t>(inner);
@@ -1495,12 +1534,11 @@ void restyle_label_widget(RC::Unreal::UObject* widget, int depth,
         }
     } else if (g_userWidgetClass && widget->IsA(g_userWidgetClass)) {
         ++stats.userWidgets;
-        // UUserWidget.WidgetTree and UWidgetTree.RootWidget offsets are
-        // 0x2C0 and 0x30 for the supported UE5.8 build.
         std::uintptr_t tree = 0;
         std::uintptr_t root = 0;
-        if (read_at(reinterpret_cast<std::uintptr_t>(widget) + 0x2C0, tree) && tree &&
-            read_at(tree + 0x30, root) && root &&
+        if (g_layout.ready &&
+            read_at(reinterpret_cast<std::uintptr_t>(widget) + g_layout.userWidgetTree, tree) && tree &&
+            read_at(tree + g_layout.widgetTreeRoot, root) && root &&
             root != reinterpret_cast<std::uintptr_t>(widget)) {
             restyle_label_widget(reinterpret_cast<RC::Unreal::UObject*>(root),
                                  depth + 1, stats, bowlNames, nativeIdProven);
@@ -1508,21 +1546,28 @@ void restyle_label_widget(RC::Unreal::UObject* widget, int depth,
     }
 }
 
+// Wrap the bowl TextBlocks collected during traversal. Replacing CanvasPanel
+// children changes its indexed child list, so this runs after traversal.
+void wrap_pending_box_labels(LabelPassStats& stats, bool logFailures, const char* stage) {
+    for (auto* label : stats.pendingBoxLabels) {
+        const auto outcome = apply_boxed_map_text(label);
+        if (outcome.success) {
+            ++stats.styled;
+            if (outcome.method == "content_wrapped") ++stats.boxesNested;
+            else if (outcome.method == "canvas_wrapped") ++stats.boxesDirect;
+            else if (outcome.method == "existing_border") ++stats.boxesExisting;
+        } else {
+            ++stats.boxFailures;
+            if (logFailures)
+                write_status(std::string(stage) + " box failed: reason=" + outcome.failure);
+        }
+    }
+}
+
 // In name-matching mode, apply text colours before attachment. Box wrapping
 // occurs after the game establishes the label's final canvas placement.
 bool prime_box_text(RC::Unreal::UObject* textWidget) {
-    if (!textWidget || !g_setFontFn || !g_setColorFn) return false;
-    auto* originalFont = textWidget->GetValuePtrByPropertyNameInChain<void>(STR("Font"));
-    if (!originalFont) return false;
-    alignas(16) std::array<std::byte, 0x60> font{};
-    if (!safe_copy(font.data(), originalFont, font.size())) return false;
-    const std::int32_t noOutline = 0;
-    std::memcpy(font.data() + 0x10, &noOutline, sizeof(noOutline));
-    SlateColorParam darkText{g_darkColor[0], g_darkColor[1],
-                             g_darkColor[2], g_darkColor[3], 0, {0,0,0}};
-    textWidget->ProcessEvent(g_setFontFn, font.data());
-    textWidget->ProcessEvent(g_setColorFn, &darkText);
-    return true;
+    return apply_plain_dark_text(textWidget);
 }
 
 // Native map labels pass through this attachment helper. The callback
@@ -1645,22 +1690,7 @@ void apply_map_label_style_pass(std::uintptr_t mapWidget, const char* stage) {
         }
     }
     restyle_label_widget(canvas, 0, stats, bowlNames);
-    // Replacing CanvasPanel children changes its indexed child list.
-    // Process the collected bowl TextBlocks only after traversal is complete.
-    for (auto* label : stats.pendingBoxLabels) {
-        const auto outcome = apply_boxed_map_text(label);
-        if (outcome.success) {
-            ++stats.styled;
-            if (outcome.method == "content_wrapped") ++stats.boxesNested;
-            else if (outcome.method == "canvas_wrapped") ++stats.boxesDirect;
-            else if (outcome.method == "existing_border") ++stats.boxesExisting;
-        } else {
-            ++stats.boxFailures;
-            if (g_labelPasses.load(std::memory_order_relaxed) < 3)
-                write_status("Box creation failed: reason=" + outcome.failure +
-                             ", ancestor_depth=" + std::to_string(outcome.canvasDepth));
-        }
-    }
+    wrap_pending_box_labels(stats, g_labelPasses.load(std::memory_order_relaxed) < 3, "Name-match");
     const auto pass = g_labelPasses.fetch_add(1, std::memory_order_relaxed) + 1;
     if (pass <= 8) {
         write_status("Map label pass " + std::to_string(pass) +
@@ -1711,8 +1741,9 @@ void collect_canvas_widget_addresses(RC::Unreal::UObject* widget, int depth,
         }
     } else if (g_userWidgetClass && widget->IsA(g_userWidgetClass)) {
         std::uintptr_t tree = 0, root = 0;
-        if (read_at(reinterpret_cast<std::uintptr_t>(widget) + 0x2C0, tree) && tree &&
-            read_at(tree + 0x30, root) && root &&
+        if (g_layout.ready &&
+            read_at(reinterpret_cast<std::uintptr_t>(widget) + g_layout.userWidgetTree, tree) && tree &&
+            read_at(tree + g_layout.widgetTreeRoot, root) && root &&
             root != reinterpret_cast<std::uintptr_t>(widget)) {
             collect_canvas_widget_addresses(reinterpret_cast<RC::Unreal::UObject*>(root),
                                             depth + 1, addresses, objectIndexes);
@@ -1846,20 +1877,7 @@ void apply_id_label_style_pass(std::uintptr_t mapWidget,
         auto* widget = reinterpret_cast<RC::Unreal::UObject*>(root);
         restyle_label_widget(widget, 0, stats, unusedNames, true);
     }
-    // Defer changes to the canvas hierarchy until traversal has finished.
-    for (auto* label : stats.pendingBoxLabels) {
-        const auto outcome = apply_boxed_map_text(label);
-        if (outcome.success) {
-            ++stats.styled;
-            if (outcome.method == "content_wrapped") ++stats.boxesNested;
-            else if (outcome.method == "canvas_wrapped") ++stats.boxesDirect;
-            else if (outcome.method == "existing_border") ++stats.boxesExisting;
-        } else {
-            ++stats.boxFailures;
-            if (pass <= 3)
-                write_status("IDSTYLE box failed: reason=" + outcome.failure);
-        }
-    }
+    wrap_pending_box_labels(stats, pass <= 3, "IDSTYLE");
     if (pass <= 8) {
         write_status("IDSTYLE pass=" + std::to_string(pass) +
             " placed=" + std::to_string(placed.num) +
@@ -2145,13 +2163,144 @@ unsigned char __fastcall hooked_generator(std::uintptr_t mapWidget,
     return result;
 }
 
+// Read the UMG/Slate layouts that label styling depends on from reflection,
+// and check that each reflected UMG function's parameters have the size the
+// parameter buffers below assume. Any failure leaves label styling off (the
+// map line features are unaffected) and logs what did not match.
+bool resolve_engine_layout() {
+    using RC::Unreal::FProperty;
+    using RC::Unreal::FStructProperty;
+    using RC::Unreal::UStruct;
+    std::string failure;
+    const auto fail = [&](const std::string& what) {
+        if (failure.empty()) failure = what;
+        return false;
+    };
+    // Offset (and optionally size) of a named property of a class or struct.
+    const auto narrow = [](const wchar_t* text) {
+        std::string out;
+        for (; *text; ++text) out.push_back(*text < 128 ? static_cast<char>(*text) : '?');
+        return out;
+    };
+    const auto field = [&](UStruct* owner, const wchar_t* name, std::size_t& offset,
+                           std::size_t* size = nullptr, UStruct** inner = nullptr) {
+        auto* property = owner ? owner->GetPropertyByNameInChain(name) : nullptr;
+        if (!property) return fail("missing property " + narrow(name));
+        offset = static_cast<std::size_t>(property->GetOffset_Internal());
+        if (size) *size = static_cast<std::size_t>(property->GetSize());
+        if (inner) {
+            auto* asStruct = RC::Unreal::CastField<FStructProperty>(property);
+            *inner = asStruct ? static_cast<UStruct*>(asStruct->GetStruct().Get()) : nullptr;
+            if (!*inner) return fail("property is not a struct: " + narrow(name));
+        }
+        return true;
+    };
+    const auto cls = [](const wchar_t* path) {
+        return RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(nullptr, nullptr, path);
+    };
+    auto* widgetTreeClass = cls(STR("/Script/UMG.WidgetTree"));
+    auto* widgetClass = cls(STR("/Script/UMG.Widget"));
+
+    EngineLayout layout{};
+    UStruct* fontStruct = nullptr;
+    UStruct* fontOutline = nullptr;
+    UStruct* brushStruct = nullptr;
+    UStruct* tintStruct = nullptr;
+    UStruct* brushOutline = nullptr;
+    std::size_t fontOutlineOffset = 0, outlineSizeOffset = 0, outlineColorOffset = 0;
+    std::size_t tintOffset = 0, specifiedOffset = 0, ruleOffset = 0;
+    std::size_t brushOutlineOffset = 0, radiiOffset = 0, widthOffset = 0;
+    std::size_t ignored = 0;
+    bool ok =
+        field(g_userWidgetClass, STR("WidgetTree"), layout.userWidgetTree) &&
+        field(widgetTreeClass, STR("RootWidget"), layout.widgetTreeRoot) &&
+        field(widgetClass, STR("Slot"), layout.widgetSlot) &&
+        field(g_canvasSlotClass, STR("LayoutData"), layout.slotLayout, &layout.slotLayoutSize) &&
+        field(g_canvasSlotClass, STR("bAutoSize"), layout.slotAutoSize) &&
+        field(g_canvasSlotClass, STR("ZOrder"), layout.slotZOrder) &&
+        field(g_textBlockClass, STR("Font"), ignored, &layout.fontSize, &fontStruct) &&
+        field(fontStruct, STR("OutlineSettings"), fontOutlineOffset, nullptr, &fontOutline) &&
+        field(fontOutline, STR("OutlineSize"), outlineSizeOffset) &&
+        field(fontOutline, STR("OutlineColor"), outlineColorOffset) &&
+        field(g_borderClass, STR("Background"), ignored, &layout.brushSize, &brushStruct) &&
+        field(brushStruct, STR("TintColor"), tintOffset, nullptr, &tintStruct) &&
+        field(tintStruct, STR("SpecifiedColor"), specifiedOffset) &&
+        field(tintStruct, STR("ColorUseRule"), ruleOffset) &&
+        field(brushStruct, STR("DrawAs"), layout.brushDrawAs) &&
+        field(brushStruct, STR("OutlineSettings"), brushOutlineOffset, nullptr, &brushOutline) &&
+        field(brushOutline, STR("CornerRadii"), radiiOffset, &layout.brushCornerRadiiSize) &&
+        field(brushOutline, STR("Width"), widthOffset);
+    if (ok) {
+        layout.fontOutlineSize = fontOutlineOffset + outlineSizeOffset;
+        layout.fontOutlineColor = fontOutlineOffset + outlineColorOffset;
+        layout.brushTintColor = tintOffset + specifiedOffset;
+        layout.brushTintRule = tintOffset + ruleOffset;
+        layout.brushCornerRadii = brushOutlineOffset + radiiOffset;
+        layout.brushOutlineWidth = brushOutlineOffset + widthOffset;
+        // Every write into the font and brush buffers must fit inside them,
+        // and FSlateColor must still be colour + rule (SlateColorParam).
+        ok = (layout.fontSize >= layout.fontOutlineColor + 16 &&
+              layout.fontSize >= layout.fontOutlineSize + 4 && layout.fontSize <= 0x400 &&
+              layout.brushSize >= layout.brushTintColor + 16 &&
+              layout.brushSize > layout.brushTintRule && layout.brushSize > layout.brushDrawAs &&
+              layout.brushSize >= layout.brushCornerRadii + layout.brushCornerRadiiSize &&
+              layout.brushSize >= layout.brushOutlineWidth + 4 && layout.brushSize <= 0x400 &&
+              layout.slotLayoutSize > 0 && layout.slotLayoutSize <= 0x200 &&
+              specifiedOffset == 0 && ruleOffset == offsetof(SlateColorParam, colorUseRule))
+            || fail("unexpected font/brush/slate-colour layout");
+    }
+    // Parameter sizes of every reflected UMG function the plugin calls.
+    const auto params = [&](RC::Unreal::UFunction* fn, const char* name, std::size_t expected) {
+        if (!fn) return fail(std::string("missing function ") + name);
+        std::size_t end = 0;
+        // Parameters are the function's own properties (no super class).
+        for (FProperty* property : RC::Unreal::TFieldRange<FProperty>(
+                 fn, RC::Unreal::EFieldIterationFlags::IncludeDeprecated))
+            end = std::max(end, static_cast<std::size_t>(property->GetOffset_Internal() +
+                                                         property->GetSize()));
+        if (end != expected)
+            return fail(std::string(name) + " parameters are " + std::to_string(end) +
+                        " bytes, expected " + std::to_string(expected));
+        return true;
+    };
+    ok = ok &&
+        params(g_setFontFn, "TextBlock.SetFont", layout.fontSize) &&
+        params(g_setColorFn, "TextBlock.SetColorAndOpacity", sizeof(SlateColorParam)) &&
+        params(g_getParentFn, "Widget.GetParent", sizeof(void*)) &&
+        params(g_getChildrenCountFn, "PanelWidget.GetChildrenCount", sizeof(std::int32_t)) &&
+        params(g_getChildAtFn, "PanelWidget.GetChildAt", sizeof(GetPanelChildParams)) &&
+        params(g_panelRemoveChildFn, "PanelWidget.RemoveChild",
+               offsetof(RemoveChildParams, result) + 1) &&
+        params(g_canvasAddChildFn, "CanvasPanel.AddChildToCanvas", sizeof(CanvasAddChildParams)) &&
+        params(g_borderSetContentFn, "ContentWidget.SetContent", sizeof(CanvasAddChildParams)) &&
+        params(g_borderSetBrushFn, "Border.SetBrush", layout.brushSize) &&
+        params(g_borderSetPaddingFn, "Border.SetPadding", sizeof(MarginParam)) &&
+        params(g_canvasSlotSetLayoutFn, "CanvasPanelSlot.SetLayout", layout.slotLayoutSize) &&
+        params(g_canvasSlotSetAutoSizeFn, "CanvasPanelSlot.SetAutoSize", 1) &&
+        params(g_canvasSlotSetZOrderFn, "CanvasPanelSlot.SetZOrder", sizeof(std::int32_t));
+    if (!ok) {
+        write_status("WARNING: Engine layout check failed (" + failure +
+                     "); bowl label styling disabled. Map lines are unaffected.");
+        return false;
+    }
+    layout.ready = true;
+    g_layout = layout;
+    const auto hex = [](std::size_t v) { std::ostringstream ss; ss << "0x" << std::hex << v; return ss.str(); };
+    write_status("Engine layout from reflection: WidgetTree=" + hex(layout.userWidgetTree) +
+                 " Root=" + hex(layout.widgetTreeRoot) + " Slot=" + hex(layout.widgetSlot) +
+                 " CanvasSlot=" + hex(layout.slotLayout) + "/" + hex(layout.slotAutoSize) +
+                 "/" + hex(layout.slotZOrder) + " Font=" + hex(layout.fontSize) +
+                 " Brush=" + hex(layout.brushSize) + "; 13 UMG parameter checks passed.");
+    return true;
+}
+
 } // namespace
 
 class ResortMapBowlTweaks final : public RC::CppUserModBase {
 public:
     ResortMapBowlTweaks() : RC::CppUserModBase() {
         ModName = STR("ResortMapBowlTweaks");
-        ModVersion = STR("1.2.0");
+        ModVersion = STR("1.3.0");
         ModDescription = STR("Configurable bowl centrelines and bowl-only map labels");
         ModAuthors = STR("Resort Map Bowl Tweaks project");
         // Do not touch logs here: INI settings are loaded in on_unreal_init().
@@ -2242,9 +2391,7 @@ public:
                     return RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UFunction*>(
                         nullptr, nullptr, name);
                 };
-                g_setTextFn = func(L"/Script/UMG.TextBlock:SetText");
                 g_getParentFn = func(L"/Script/UMG.Widget:GetParent");
-                g_setVisibilityFn = func(L"/Script/UMG.Widget:SetVisibility");
                 g_canvasAddChildFn = func(L"/Script/UMG.CanvasPanel:AddChildToCanvas");
                 g_borderSetContentFn = func(L"/Script/UMG.ContentWidget:SetContent");
                 g_borderSetBrushFn = func(L"/Script/UMG.Border:SetBrush");
@@ -2258,7 +2405,6 @@ public:
                     std::to_string(g_canvasPanelClass != nullptr) +
                     " Slot=" + std::to_string(g_canvasSlotClass != nullptr) +
                     " Border=" + std::to_string(g_borderClass != nullptr) +
-                    " SetText=" + std::to_string(g_setTextFn != nullptr) +
                     " SetBrush=" + std::to_string(g_borderSetBrushFn != nullptr) +
                     " AddChild=" + std::to_string(g_canvasAddChildFn != nullptr) +
                     " ContentWidget=" + std::to_string(g_contentWidgetClass != nullptr) +
@@ -2273,6 +2419,7 @@ public:
                 nullptr, nullptr, STR("/Script/UMG.PanelWidget:GetChildrenCount"));
             g_getChildAtFn = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UFunction*>(
                 nullptr, nullptr, STR("/Script/UMG.PanelWidget:GetChildAt"));
+            resolve_engine_layout();
             if (!g_textBlockClass || !g_panelWidgetClass || !g_setFontFn ||
                 !g_setColorFn || !g_getChildrenCountFn || !g_getChildAtFn) {
                 write_status("WARNING: Required UMG reflection not found; label text may remain default.");
