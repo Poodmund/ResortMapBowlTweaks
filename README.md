@@ -1,6 +1,6 @@
 # Resort Map Bowl Tweaks
 
-**Version 1.1.0 - Ski-E-O Resort Map Bowl Tweaks mod**
+**Version 1.1.1 - Ski-E-O Resort Map Bowl Tweaks mod**
 
 Resort Map Bowl Tweaks changes how bowls are shown in the game's Resort Map view. It replaces their outline-based map strokes with calculated downhill centrelines and provides options for line and name-label presentation. It does not modify the resort's world geometry, save data, or trail definitions.
 
@@ -60,9 +60,9 @@ The game's Reset button does not currently reset the four mod settings; change t
 - A compatible **RE-UE4SS** native C++ mod environment, including **MinHook**, for compiling this source.
 - A configured CMake project exposing the 'BowlMapDiagnostic' target (or an equivalent project configured to build this source).
 
-The mod searches the running executable's code sections for five unique native-function signatures and checks eleven machine-instruction layout invariants before installing hooks. It also checks selected native record data at runtime. These precautions reduce dependence on fixed function addresses, but they do not guarantee compatibility with a future game update. The mod can deliberately decline to install hooks if code signatures or layout evidence differ. Internal Unreal and game structure layouts still require a compatible build.
+The mod searches the running executable's code sections for five unique native-function signatures and checks twelve machine-instruction layout invariants before installing hooks. It also checks selected native record data at runtime. These precautions reduce dependence on fixed function addresses, but they do not guarantee compatibility with a future game update. The mod can deliberately decline to install hooks if code signatures or layout evidence differ. Internal Unreal and game structure layouts still require a compatible build.
 
-**Tested game build:** CL8239
+**Tested game build:** CL9750 (v1.1.0 supported CL8239)
 
 ## Build from source
 
