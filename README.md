@@ -1,6 +1,6 @@
 # Resort Map View Tweaks
 
-**Version 1.4.0 - Ski-E-O Resort Map View Tweaks mod**
+**Version 1.4.1 - Ski-E-O Resort Map View Tweaks mod**
 
 Resort Map View Tweaks (called Resort Map Bowl Tweaks before v1.4.0) changes how bowls and trail names are shown in the game's Resort Map view. It replaces bowls' outline-based map strokes with calculated downhill centrelines and provides options for line and name-label presentation, including drawing trail names along their trails. It does not modify the resort's world geometry, save data, or trail definitions.
 
@@ -25,7 +25,7 @@ For **easy** installation, please, install through Z's Mod Manager.
 For **manual** installation, download the latest released mod download package and extract into Ski-E-O's 'mods' directory. The installed layout is:
 
 ```text
-skieogame/mods/ResortMapViewTweaks/
+skieogame/mods/ResortMapBowlTweaks/
 ├── mod.ini
 ├── dlls/
 │   └── main.dll
@@ -35,13 +35,15 @@ skieogame/mods/ResortMapViewTweaks/
 └── LICENSE.md
 ```
 
-Enable `ResortMapViewTweaks` through your UE4SS mod loader or mod manager i.e., Z's Mod Manager as appropriate for your installation.
+Enable Resort Map View Tweaks (folder `ResortMapBowlTweaks`) through your UE4SS mod loader or mod manager i.e., Z's Mod Manager as appropriate for your installation.
 
 The mod creates `ResortMapViewTweaks.ini` on first native load if missing, and creates log files when diagnostic logging is enabled. These generated files are not part of the installation archive.
 
 ### Upgrading from Resort Map Bowl Tweaks
 
-Version 1.4.0 renamed the mod, so its folder is now `ResortMapViewTweaks`. Remove the old `ResortMapBowlTweaks` folder: the two versions must not be enabled together. If the old folder is still present when the new version first runs, your settings are copied across; to keep them, start the game once with the old mod disabled before deleting its folder.
+The mod was renamed in version 1.4.0, but its folder is still called `ResortMapBowlTweaks` so that Z's Mod Manager can update it. Do not rename the folder. Your settings are copied from `ResortMapBowlTweaks.ini` to `ResortMapViewTweaks.ini` the first time the new version runs.
+
+If you installed version 1.4.0 in a folder called `ResortMapViewTweaks`, remove that folder: only one copy of the mod may be enabled.
 
 ## Using the in-game settings
 
@@ -85,8 +87,8 @@ This is a source-only archive. It does not contain the game executable, the RE-U
    cmake --build build --config Game__Shipping__Win64 --target BowlMapDiagnostic -- /p:VcpkgEnabled=false
    ```
 
-3. Install the resulting mod DLL as 'mods/ResortMapViewTweaks/dlls/main.dll' under the Ski-E-O game directory.
-4. Install 'config/ResortMapViewTweaks.ini' at 'mods/ResortMapViewTweaks/ResortMapViewTweaks.ini'.
+3. Install the resulting mod DLL as 'mods/ResortMapBowlTweaks/dlls/main.dll' under the Ski-E-O game directory.
+4. Install 'config/ResortMapViewTweaks.ini' at 'mods/ResortMapBowlTweaks/ResortMapViewTweaks.ini'.
 5. Restart the game to load the DLL and configuration.
 
 The exact output name and build directory can vary with your CMake setup; rename the compiled DLL to 'main.dll' if necessary.
@@ -119,7 +121,7 @@ Colours are sRGB hex values. In 'hidden' line mode, bowl strokes are suppressed 
 
 To inspect a compatibility or styling problem, set 'debug = true', restart the game, and open the Resort Map. The log is written to:
 
-'mods/ResortMapViewTweaks/logs/ResortMapViewTweaks.log'
+'mods/ResortMapBowlTweaks/logs/ResortMapViewTweaks.log'
 
 ## Known issues
 

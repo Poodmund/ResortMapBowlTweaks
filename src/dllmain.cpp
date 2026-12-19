@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: 0BSD
-// Ski-E-O ResortMapViewTweaks v1.4.0
+// Ski-E-O ResortMapViewTweaks v1.4.1
 // Customises bowl centreline strokes and name labels in the Resort Map view.
 
 #include <Windows.h>
@@ -268,7 +268,7 @@ std::filesystem::path resolve_mod_folder() {
     wchar_t filename[32768]{};
     const DWORD n = GetModuleFileNameW(mod, filename, 32768);
     if (n == 0 || n >= 32768) return {};
-    // mods/ResortMapViewTweaks/dlls/main.dll -> mods/ResortMapViewTweaks/
+    // mods/ResortMapBowlTweaks/dlls/main.dll -> mods/ResortMapBowlTweaks/
     return std::filesystem::path(filename).parent_path().parent_path();
 }
 
@@ -813,12 +813,11 @@ void load_mod_settings() {
         return;
     }
     const auto path = g_modDirectory / L"ResortMapViewTweaks.ini";
-    // Before v1.4.0 the mod was called ResortMapBowlTweaks. Carry its settings
-    // over on first run if the old folder is still there; never overwrite.
+    // Before v1.4.0 the mod was called ResortMapBowlTweaks, and its folder still
+    // is. Carry over an INI with the old name on first run; never overwrite.
     {
         std::error_code error;
-        std::filesystem::copy_file(g_modDirectory.parent_path() / L"ResortMapBowlTweaks" /
-                                       L"ResortMapBowlTweaks.ini",
+        std::filesystem::copy_file(g_modDirectory / L"ResortMapBowlTweaks.ini",
                                    path, std::filesystem::copy_options::skip_existing, error);
     }
     const auto iniStatus = create_default_ini_if_missing(path);
@@ -837,7 +836,7 @@ void load_mod_settings() {
         if (!logPath.empty()) {
             std::lock_guard<std::mutex> guard(g_logMutex);
             std::ofstream reset(logPath, std::ios::trunc);
-            if (reset) reset << "ResortMapViewTweaks 1.4.0\n";
+            if (reset) reset << "ResortMapViewTweaks 1.4.1\n";
         }
         if (iniStatus == DefaultIniStatus::Created)
             write_status("Created default INI: " + path.string());
@@ -3233,7 +3232,7 @@ class ResortMapViewTweaks final : public RC::CppUserModBase {
 public:
     ResortMapViewTweaks() : RC::CppUserModBase() {
         ModName = STR("ResortMapViewTweaks");
-        ModVersion = STR("1.4.0");
+        ModVersion = STR("1.4.1");
         ModDescription = STR("Configurable bowl centrelines, bowl labels and trail-name placement");
         ModAuthors = STR("Resort Map View Tweaks project");
         // Do not touch logs here: INI settings are loaded in on_unreal_init().
