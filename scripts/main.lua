@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: 0BSD
--- ResortMapViewTweaks v1.4.0: in-game Interface settings.
+-- ResortMapViewTweaks v1.4.1: in-game Interface settings.
 -- The five visual options are committed only through the game's Apply action.
 -- The native component reloads the committed INI before rebuilding Resort Map.
 
@@ -120,7 +120,10 @@ local function resolve_ini_path()
     end
     local mod_dir=normalized:sub(1,#normalized-#suffix)
     local mod_name=mod_dir:match("([^/]+)$")
-    if not mod_name or mod_name:lower()~="resortmapviewtweaks" then
+    -- The folder keeps the mod's original name, which the mod manager needs for
+    -- updates. v1.4.0 was installed as ResortMapViewTweaks, so accept that too.
+    local folder=mod_name and mod_name:lower()
+    if folder~="resortmapbowltweaks" and folder~="resortmapviewtweaks" then
         return nil, "Unexpected Lua mod directory: "..mod_dir
     end
     -- The UI script and native DLL share the same mod directory.
@@ -1043,8 +1046,8 @@ local function start_monitor()
     report("MONITOR: backend="..backend.." interval_ms="..monitor_interval_ms)
 end
 -- UI is installed automatically. No development hotkeys are registered.
-print(PREFIX .. "v1.4.0 Settings UI loading\n")
-report("v1.4.0 loaded: Interface settings and Apply-only INI persistence")
+print(PREFIX .. "v1.4.1 Settings UI loading\n")
+report("v1.4.1 loaded: Interface settings and Apply-only INI persistence")
 install_hooks("startup")
 watch_panels()
 start_monitor()
