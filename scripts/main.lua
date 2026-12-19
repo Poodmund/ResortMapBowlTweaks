@@ -1,10 +1,10 @@
 -- SPDX-License-Identifier: 0BSD
--- ResortMapBowlTweaks v1.3.1: in-game Interface settings.
--- The four visual options are committed only through the game's Apply action.
+-- ResortMapViewTweaks v1.4.0: in-game Interface settings.
+-- The five visual options are committed only through the game's Apply action.
 -- The native component reloads the committed INI before rebuilding Resort Map.
 
-local PREFIX = "[ResortMapBowlTweaks.UI] "
-local LOG_NAME = "ResortMapBowlTweaks_UI.log"
+local PREFIX = "[ResortMapViewTweaks.UI] "
+local LOG_NAME = "ResortMapViewTweaks_UI.log"
 local automatic = true
 local automatic_positioning = true
 local monitor_interval_ms = 500
@@ -21,6 +21,7 @@ local definitions = {
     { key="dash_length", label="Dash length", values={}, default="7" },
     { key="gap_length", label="Dash spacing", values={}, default="15" },
     { key="trail_name_text", label="Bowl name label style", values={"Default", "Inverted", "Box"}, default="Default" },
+    { key="trail_name_position", label="Trail name position", values={"Default", "Along trail"}, default="Default" },
 }
 for n=3,30 do definitions[2].values[#definitions[2].values+1] = tostring(n) end
 for n=4,60 do definitions[3].values[#definitions[3].values+1] = tostring(n) end
@@ -119,14 +120,14 @@ local function resolve_ini_path()
     end
     local mod_dir=normalized:sub(1,#normalized-#suffix)
     local mod_name=mod_dir:match("([^/]+)$")
-    if not mod_name or mod_name:lower()~="resortmapbowltweaks" then
+    if not mod_name or mod_name:lower()~="resortmapviewtweaks" then
         return nil, "Unexpected Lua mod directory: "..mod_dir
     end
     -- The UI script and native DLL share the same mod directory.
-    return mod_dir.."/ResortMapBowlTweaks.ini", normalized
+    return mod_dir.."/ResortMapViewTweaks.ini", normalized
 end
 CONFIG_PATH, CONFIG_SOURCE=resolve_ini_path()
-local INI_KEYS={"lines","dash_length","gap_length","trail_name_text"}
+local INI_KEYS={"lines","dash_length","gap_length","trail_name_text","trail_name_position"}
 local function trimmed(value)
     return tostring(value):match("^%s*(.-)%s*$")
 end
@@ -192,7 +193,7 @@ local function parse_ini_values(body)
     end
     return result
 end
--- Update only the four UI-controlled values. Preserve unrelated options,
+-- Update only the five UI-controlled values. Preserve unrelated options,
 -- existing comments, and any future configuration keys.
 local function update_ini_text(body,values)
     local newline=body:find("\r\n",1,true) and "\r\n" or "\n"
@@ -506,7 +507,7 @@ end
 -- screen, gold in-game) and are then styled by a native helper. Those flags are
 -- not reflected, so the native DLL performs that step on request.
 local function style_spinner_natively(choice,reference)
-    local bridge=rawget(_G,"ResortMapBowlTweaks_StyleSpinner")
+    local bridge=rawget(_G,"ResortMapViewTweaks_StyleSpinner")
     if type(bridge)~="function" then return false,"bridge_unavailable" end
     if not reference or not valid(reference.choice) or not valid(choice) then
         return false,"no_reference"
@@ -1042,8 +1043,8 @@ local function start_monitor()
     report("MONITOR: backend="..backend.." interval_ms="..monitor_interval_ms)
 end
 -- UI is installed automatically. No development hotkeys are registered.
-print(PREFIX .. "v1.3.1 Settings UI loading\n")
-report("v1.3.1 loaded: Interface settings and Apply-only INI persistence")
+print(PREFIX .. "v1.4.0 Settings UI loading\n")
+report("v1.4.0 loaded: Interface settings and Apply-only INI persistence")
 install_hooks("startup")
 watch_panels()
 start_monitor()
