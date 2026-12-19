@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: 0BSD
-// Ski-E-O ResortMapBowlTweaks v1.3.0
+// Ski-E-O ResortMapBowlTweaks v1.3.1
 // Customises bowl centreline strokes and name labels in the Resort Map view.
 
 #include <Windows.h>
@@ -508,8 +508,9 @@ bool resolve_native_functions(ResolvedNativeFunctions& functions) {
     write_status("All native signatures and layout checks passed. PE timestamp=" +
                  std::to_string(nt->FileHeader.TimeDateStamp) +
                  ", image size=" + std::to_string(imageSize));
-    // Verified build: CL9750 (CL8239 was TimeDateStamp=2061847679, image size=190664704).
-    if (nt->FileHeader.TimeDateStamp != 2392827625U || imageSize != 192655360U) {
+    // Verified build: CL9963 (CL9750 was TimeDateStamp=2392827625, image size=192655360;
+    // CL8239 was TimeDateStamp=2061847679, image size=190664704).
+    if (nt->FileHeader.TimeDateStamp != 3845363019U || imageSize != 192782336U) {
         write_status("WARNING: Updated/unverified game build: instruction evidence passed, "
                      "but native layouts, UMG fields and hook ABI are not fully proven.");
     }
@@ -813,7 +814,7 @@ void load_mod_settings() {
         if (!logPath.empty()) {
             std::lock_guard<std::mutex> guard(g_logMutex);
             std::ofstream reset(logPath, std::ios::trunc);
-            if (reset) reset << "ResortMapBowlTweaks 1.3.0\n";
+            if (reset) reset << "ResortMapBowlTweaks 1.3.1\n";
         }
         if (iniStatus == DefaultIniStatus::Created)
             write_status("Created default INI: " + path.string());
@@ -968,6 +969,14 @@ bool try_painted_bowl_record(std::uintptr_t colorPtr, std::int32_t& index) {
     return index_is_replaced_bowl(index);
 }
 
+// The game draws closed trails dashed (record +0x3C): it splits the line
+// itself and calls the painter once per dash. Since CL9963 at the latest that
+// includes trails closed for the season or outside opening hours.
+bool painted_record_is_closed(std::uintptr_t colorPtr) {
+    std::uint8_t dashed = 0;
+    return read_at(colorPtr + 28, dashed) && dashed == 1; // record +0x3C
+}
+
 // Render each dash through the *original* game painter. The points here are
 // 2-D map-local coordinates after native projection, so dash/gap lengths do
 // not depend on the stored 3-D path or which camera direction was selected.
@@ -996,6 +1005,11 @@ void __fastcall hooked_paint_line(std::uintptr_t elementList,
     if (g_strokeStyle == StrokeStyle::Hidden) {
         // Secondary safety net; the generated bowl stroke point arrays are
         // also blanked before they reach the map painter.
+        return;
+    }
+    if (painted_record_is_closed(colorPtr)) {
+        // Already one of the game's own closed-trail dashes; do not dash it again.
+        original();
         return;
     }
     if (thickness >= 12.0f) { // Leave special end-cap elements alone in dashed mode.
@@ -2300,7 +2314,7 @@ class ResortMapBowlTweaks final : public RC::CppUserModBase {
 public:
     ResortMapBowlTweaks() : RC::CppUserModBase() {
         ModName = STR("ResortMapBowlTweaks");
-        ModVersion = STR("1.3.0");
+        ModVersion = STR("1.3.1");
         ModDescription = STR("Configurable bowl centrelines and bowl-only map labels");
         ModAuthors = STR("Resort Map Bowl Tweaks project");
         // Do not touch logs here: INI settings are loaded in on_unreal_init().

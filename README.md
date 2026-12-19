@@ -1,6 +1,6 @@
 # Resort Map Bowl Tweaks
 
-**Version 1.3.0 - Ski-E-O Resort Map Bowl Tweaks mod**
+**Version 1.3.1 - Ski-E-O Resort Map Bowl Tweaks mod**
 
 Resort Map Bowl Tweaks changes how bowls are shown in the game's Resort Map view. It replaces their outline-based map strokes with calculated downhill centrelines and provides options for line and name-label presentation. It does not modify the resort's world geometry, save data, or trail definitions.
 
@@ -51,6 +51,8 @@ Open Settings -> Interface and look immediately below Trail Rating Style for the
 
 The dash controls are disabled when the line style is Solid or Hidden. The mod's controls behave like the game's own settings: changing one enables Apply, and pressing Apply saves all four options to the INI, dims the Apply button and shows the game's applied confirmation. Pressing Back with unapplied changes shows the game's "unapplied settings" prompt; Apply & Exit saves the mod's options too, and Discard reverts them. To see new map styling, open or rebuild Resort Map after applying.
 
+The game draws closed trails as dashed lines, including trails closed for the season or outside opening hours. Closed bowls follow this: with Solid or Dashed selected they use the game's closed-trail dashes, and your chosen line style returns when the bowl opens. Hidden still hides them.
+
 The game's Reset button does not currently reset the four mod settings; change them using the controls and press Apply.
 
 ## Requirements and compatibility
@@ -62,7 +64,7 @@ The game's Reset button does not currently reset the four mod settings; change t
 
 The mod searches the running executable's code sections for five unique native-function signatures and checks twelve machine-instruction layout invariants before installing hooks. It also checks selected native record data at runtime. These precautions reduce dependence on fixed function addresses, but they do not guarantee compatibility with a future game update. The mod can deliberately decline to install hooks if code signatures or layout evidence differ. The Unreal Engine widget layouts used for label styling are read from the game's reflection data at startup, and label styling turns itself off (leaving the map lines working) if they do not match what it expects. The game's own native map structures still require a compatible build.
 
-**Tested game build:** CL9750 (v1.1.0 supported CL8239)
+**Tested game build:** CL9963 (v1.1.0 supported CL8239)
 
 ## Build from source
 
